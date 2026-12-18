@@ -1,4 +1,4 @@
-name: Build & Verify (macOS + Windows)
+name: Build & Release (macOS + Windows)
 
 on:
   push:
@@ -7,6 +7,9 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test-and-build:
@@ -51,19 +54,32 @@ jobs:
       - name: Tauri Crate Clippy
         run: cargo clippy --manifest-path apps/gui/src-tauri/Cargo.toml --all-targets -- -D warnings
 
-      - name: Build macOS CLI + FE.app
+      - name: Build & Package macOS (GUI + CLI)
         if: matrix.platform == 'macos'
+        shell: bash
         run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME:-dev}"
+          if [[ "$VER" != v* ]]; then VER="v0.1.0"; fi
           cargo build --release --bin fe
           ./scripts/build-desktop.sh
           mkdir -p dist/release-macos
-          cp target/release/fe dist/release-macos/fe
-          ditto -c -k --sequesterRsrc --keepParent dist/FE.app dist/release-macos/FE-macos.app.zip
+          ditto -c -k --sequesterRsrc --keepParent dist/FE.app "dist/release-macos/FE-${VER}-macos-arm64-gui.zip"
+          tar -czf "dist/release-macos/fe-${VER}-macos-arm64-cli.tar.gz" -C target/release fe
+          ls -lh dist/release-macos
 
-      - name: Build Windows CLI + FE.exe
+      - name: Build & Package Windows (GUI + CLI)
         if: matrix.platform == 'windows'
         shell: pwsh
-        run: ./scripts/build-windows.ps1
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Ver = $env:GITHUB_REF_NAME
+          if (-not $Ver -or -not $Ver.StartsWith("v")) { $Ver = "v0.1.0" }
+          .\scripts\build-windows.ps1
+          New-Item -ItemType Directory -Force -Path "dist\release-windows" | Out-Null
+          Compress-Archive -Force -Path "dist\FE-windows\FE.exe" -DestinationPath "dist\release-windows\FE-$Ver-windows-x64-gui.zip"
+          Compress-Archive -Force -Path "dist\FE-windows\fe.exe" -DestinationPath "dist\release-windows\fe-$Ver-windows-x64-cli.zip"
+          Get-ChildItem "dist\release-windows"
 
       - name: Upload macOS Artifacts
         if: matrix.platform == 'macos'
@@ -77,4 +93,63 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: fe-windows
-          path: dist/FE-windows
+          path: dist/release-windows
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: test-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download macOS packages
+        uses: actions/download-artifact@v4
+        with:
+          name: fe-macos
+          path: release-assets
+
+      - name: Download Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          name: fe-windows
+          path: release-assets
+
+      - name: Generate SHA-256 Checksums
+        working-directory: release-assets
+        run: |
+          sha256sum FE-* fe-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## FE (Fuck Everything) ${TAG}
+
+          纯 Rust 编写的 Android APK 静态逆向、反编译、SAST 安全审计与重打包工作台（零 JVM / 零 Android SDK，GUI 内置简体中文 / English 实时切换）。
+
+          ### 下载说明（按系统与形态区分）
+
+          | 平台 | 形态 | 文件 | 说明 |
+          | --- | --- | --- | --- |
+          | **macOS (Apple Silicon)** | **桌面端 GUI** | \`FE-${TAG}-macos-arm64-gui.zip\` | 解压得到 \`FE.app\`（首次运行如遇 Gatekeeper 提示，执行 \`xattr -cr FE.app\` 后打开） |
+          | **macOS (Apple Silicon)** | **命令行 CLI** | \`fe-${TAG}-macos-arm64-cli.tar.gz\` | 解压得到单二进制 \`fe\`（含 CLI + MCP 26 工具 + 本地回环 \`fe serve\`） |
+          | **Windows (x64)** | **桌面端 GUI** | \`FE-${TAG}-windows-x64-gui.zip\` | 解压即运行 \`FE.exe\`（Win10/11 内置 WebView2，无需安装 JDK / SDK） |
+          | **Windows (x64)** | **命令行 CLI** | \`fe-${TAG}-windows-x64-cli.zip\` | 解压得到单二进制 \`fe.exe\`（支持 PowerShell 自动补全） |
+
+          校验和见 \`SHA256SUMS.txt\`。
+          EOF
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${TAG}" --notes-file release-notes.md --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "FE (Fuck Everything) ${TAG}" \
+              --notes-file release-notes.md \
+              --repo "${GITHUB_REPOSITORY}"
+          fi

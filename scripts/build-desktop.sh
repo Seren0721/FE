@@ -9,7 +9,11 @@ echo "[1/3] Building GUI frontend bundle (apps/gui/dist)..."
 ./apps/gui/node_modules/.bin/vite build apps/gui
 
 echo "[2/3] Building Tauri v2 native desktop binary (custom-protocol embedded)..."
-cargo build --release --offline --manifest-path apps/gui/src-tauri/Cargo.toml
+if [ -n "${CI:-}" ]; then
+  cargo build --release --manifest-path apps/gui/src-tauri/Cargo.toml
+else
+  cargo build --release --offline --manifest-path apps/gui/src-tauri/Cargo.toml
+fi
 
 APP_DIR="$ROOT/dist/FE.app"
 rm -rf "$APP_DIR"
