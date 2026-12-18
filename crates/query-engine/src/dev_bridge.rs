@@ -513,6 +513,9 @@ mod tests {
         );
         assert!(cmd.contains("adb -s emulator-5554 shell am start"));
         assert!(cmd.contains("-a android.intent.action.VIEW"));
+        #[cfg(windows)]
+        assert!(cmd.contains("-d \"acme://open?tab=home\""));
+        #[cfg(not(windows))]
         assert!(cmd.contains("-d 'acme://open?tab=home'"));
         assert!(cmd.contains("-n com.acme.demo/com.acme.demo.DeepLinkActivity"));
     }
