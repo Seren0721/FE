@@ -1,0 +1,80 @@
+name: Build & Verify (macOS + Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Rust Clippy & Tests (Workspace)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: GUI TypeScript, Vitest & Bundle
+        working-directory: apps/gui
+        run: |
+          npm ci
+          npx tsc -p tsconfig.json --noEmit
+          npx vitest run
+          npm run build
+
+      - name: Tauri Crate Clippy
+        run: cargo clippy --manifest-path apps/gui/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build macOS CLI + FE.app
+        if: matrix.platform == 'macos'
+        run: |
+          cargo build --release --bin fe
+          ./scripts/build-desktop.sh
+          mkdir -p dist/release-macos
+          cp target/release/fe dist/release-macos/fe
+          ditto -c -k --sequesterRsrc --keepParent dist/FE.app dist/release-macos/FE-macos.app.zip
+
+      - name: Build Windows CLI + FE.exe
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+
+      - name: Upload macOS Artifacts
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fe-macos
+          path: dist/release-macos
+
+      - name: Upload Windows Artifacts
+        if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fe-windows
+          path: dist/FE-windows

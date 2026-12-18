@@ -1,0 +1,13 @@
+/target
+/dist
+**/*.rs.bk
+.DS_Store
+*.swp
+.idea/
+.vscode/
+apps/gui/node_modules/
+apps/gui/dist/
+apps/gui/src-tauri/target/
+*.apk
+*.apks
+*.xapk

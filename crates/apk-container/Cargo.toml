@@ -1,0 +1,15 @@
+[package]
+name = "apk-container"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+fe-fixtures.workspace = true

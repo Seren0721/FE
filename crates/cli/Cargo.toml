@@ -1,0 +1,20 @@
+[package]
+name = "fe-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fe"
+path = "src/main.rs"
+
+[dependencies]
+apk-container.workspace = true
+clap.workspace = true
+elf-meta.workspace = true
+query-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+fe-fixtures.workspace = true

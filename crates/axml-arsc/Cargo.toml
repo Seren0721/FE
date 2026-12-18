@@ -1,0 +1,13 @@
+[package]
+name = "axml-arsc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+android-framework-db.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+fe-fixtures.workspace = true
