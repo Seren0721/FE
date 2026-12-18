@@ -126,7 +126,7 @@ fe completions powershell | Out-String | Invoke-Expression
 ./scripts/build-desktop.sh
 open dist/FE.app
 
-# Windows PowerShell（生成 dist\FE-windows\FE.exe 与 fe.exe）
+# Windows PowerShell（生成 dist\FE-windows\FE-GUI.exe 与 fe.exe）
 .\scripts\build-windows.ps1
 ```
 

@@ -77,7 +77,7 @@ jobs:
           if (-not $Ver -or -not $Ver.StartsWith("v")) { $Ver = "v0.1.0" }
           .\scripts\build-windows.ps1
           New-Item -ItemType Directory -Force -Path "dist\release-windows" | Out-Null
-          Compress-Archive -Force -Path "dist\FE-windows\FE.exe" -DestinationPath "dist\release-windows\FE-$Ver-windows-x64-gui.zip"
+          Compress-Archive -Force -Path "dist\FE-windows\FE-GUI.exe" -DestinationPath "dist\release-windows\FE-$Ver-windows-x64-gui.zip"
           Compress-Archive -Force -Path "dist\FE-windows\fe.exe" -DestinationPath "dist\release-windows\fe-$Ver-windows-x64-cli.zip"
           Get-ChildItem "dist\release-windows"
 
@@ -138,7 +138,7 @@ jobs:
           | --- | --- | --- | --- |
           | **macOS (Apple Silicon)** | **桌面端 GUI** | \`FE-${TAG}-macos-arm64-gui.zip\` | 解压得到 \`FE.app\`（首次运行如遇 Gatekeeper 提示，执行 \`xattr -cr FE.app\` 后打开） |
           | **macOS (Apple Silicon)** | **命令行 CLI** | \`fe-${TAG}-macos-arm64-cli.tar.gz\` | 解压得到单二进制 \`fe\`（含 CLI + MCP 26 工具 + 本地回环 \`fe serve\`） |
-          | **Windows (x64)** | **桌面端 GUI** | \`FE-${TAG}-windows-x64-gui.zip\` | 解压即运行 \`FE.exe\`（Win10/11 内置 WebView2，无需安装 JDK / SDK） |
+          | **Windows (x64)** | **桌面端 GUI** | \`FE-${TAG}-windows-x64-gui.zip\` | 解压即运行 \`FE-GUI.exe\`（Win10/11 内置 WebView2，无需安装 JDK / SDK） |
           | **Windows (x64)** | **命令行 CLI** | \`fe-${TAG}-windows-x64-cli.zip\` | 解压得到单二进制 \`fe.exe\`（支持 PowerShell 自动补全） |
 
           校验和见 \`SHA256SUMS.txt\`。
