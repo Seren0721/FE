@@ -20,8 +20,8 @@ pub use arsc_edit::{
     ArscAppliedPatch, ArscPatchOp, ArscPatchOutput, parse_values_xml_patches, patch_arsc,
 };
 pub use axml::{
-    AxmlAnomaly, AxmlAttribute, AxmlDocument, AxmlError, AxmlEvent, AxmlValue, decode_axml,
-    render_xml, render_xml_with_resolver,
+    AxmlAnomaly, AxmlAttribute, AxmlDocument, AxmlError, AxmlEvent, AxmlResourceRef, AxmlValue,
+    decode_axml, find_axml_resource_refs, render_xml, render_xml_with_resolver,
 };
 pub use axml_encode::{compile_xml_to_axml, encode_axml_document};
 pub use manifest::{

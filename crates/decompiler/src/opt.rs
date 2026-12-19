@@ -42,7 +42,9 @@ pub fn optimize_method_blocks(
         inline_single_use_temps(arena, block, live_elsewhere);
         // Pass 3: collapse `new StringBuilder().append(...)...toString()` chains
         fold_string_builders(arena, block);
-        // Pass 4: second inlining pass after StringBuilder collapsing
+        // Pass 3b: collapse `T[] a = new T[K]; a[0] = e0; ... a[K-1] = eK;` into `new T[]{e0, ...}`
+        fold_array_init_literals(arena, block);
+        // Pass 4: second inlining pass after StringBuilder/array collapsing
         inline_single_use_temps(arena, block, live_elsewhere);
         // Pass 5: coerce typed literals (`return 0` -> `null`/`false`, `setEnabled(1)` -> `setEnabled(true)`, field puts, terminators)
         coerce_typed_literals(arena, block, return_type);
@@ -317,6 +319,81 @@ fn fold_tail_return_predecessors(
 /// `p1` is `WebResourceRequest` and RHS is `Map`) into fresh typed local variables whenever the
 /// overwritten value's lifetime is either strictly block-local OR dominated by the defining block
 /// with no conflicting redefinitions along reachable paths.
+fn fold_array_init_literals(arena: &mut IrArena, block: &mut LiftedBlock) {
+    let mut i = 0usize;
+    while i < block.stmts.len() {
+        let (arr_name, elem_ty, arr_len) = match &block.stmts[i] {
+            Stmt::Assign { dst_name, val, .. } => match arena.get(*val) {
+                Expr::NewArray { elem_ty, len } => match arena.get(*len) {
+                    Expr::IntLit { value, .. } if (1..=16).contains(value) => {
+                        (dst_name.clone(), elem_ty.clone(), *value as usize)
+                    }
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                },
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            },
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i + arr_len >= block.stmts.len() {
+            i += 1;
+            continue;
+        }
+        let mut slots: Vec<Option<ExprId>> = vec![None; arr_len];
+        let mut ok = true;
+        for step in 0..arr_len {
+            let st = &block.stmts[i + 1 + step];
+            match st {
+                Stmt::ArrayPut { arr, idx, val } => {
+                    let is_same_arr = matches!(arena.get(*arr), Expr::Reg { name } if name == &arr_name);
+                    let idx_opt = match arena.get(*idx) {
+                        Expr::IntLit { value, .. } if *value >= 0 && (*value as usize) < arr_len => {
+                            Some(*value as usize)
+                        }
+                        _ => None,
+                    };
+                    if !is_same_arr {
+                        ok = false;
+                        break;
+                    }
+                    let Some(slot_idx) = idx_opt else {
+                        ok = false;
+                        break;
+                    };
+                    let mut val_reads = HashSet::new();
+                    collect_expr_reads(arena, *val, &mut val_reads);
+                    if slots[slot_idx].is_some() || val_reads.contains(&arr_name) {
+                        ok = false;
+                        break;
+                    }
+                    slots[slot_idx] = Some(*val);
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && slots.iter().all(Option::is_some) {
+            let elements: Vec<ExprId> = slots.into_iter().flatten().collect();
+            let new_expr = arena.alloc(Expr::FilledNewArray { elem_ty, elements });
+            if let Stmt::Assign { val, .. } = &mut block.stmts[i] {
+                *val = new_expr;
+            }
+            block.stmts.drain((i + 1)..=(i + arr_len));
+        }
+        i += 1;
+    }
+}
+
 fn split_incompatible_param_overwrites(
     cfg: &ControlFlowGraph,
     dom: &DomInfo,

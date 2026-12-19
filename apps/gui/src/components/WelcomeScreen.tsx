@@ -58,8 +58,8 @@ export function WelcomeScreen({
           <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text)" }}>
             {isTauriRuntime()
               ? bi(
-                  "将任意 .apk 文件拖入此窗口，或点击下方按钮打开",
-                  "Drop any .apk / .aab / .xapk / .dex file or DEX folder here, or click below",
+                  "将任意 .apk / .jar / .dex 文件拖入此窗口，或点击下方按钮打开",
+                  "Drop any .apk / .aab / .xapk / .jar / .dex file or DEX folder here, or click below",
                 )
               : bi(
                   "请在顶部输入本地 APK 路径开始静态分析",

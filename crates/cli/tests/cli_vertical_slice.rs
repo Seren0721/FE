@@ -1132,11 +1132,59 @@ fn cli_arsc_patch_and_repack_values_xml_end_to_end() {
         .expect("fe res int");
     assert!(int_out.status.success());
     let int_txt = String::from_utf8_lossy(&int_out.stdout);
-    assert!(
-        int_txt.contains("9999"),
-        "expected integer=9999:\n{int_txt}"
-    );
+    assert!(int_txt.contains("9999"), "expected integer=9999:\n{int_txt}");
 
     let _ = fs::remove_file(apk);
     let _ = fs::remove_dir_all(work_dir);
+}
+
+#[test]
+fn classes_short_filter_flag_and_batch_decompile_work() {
+    let apk = write_temp_apk("cli_ergonomics.apk", &fe_fixtures::minimal_valid_apk());
+
+    // 1. `classes -f <filter>` short alias
+    let cls_out = Command::new(fe_bin())
+        .args(["--no-cache", "classes", apk.to_str().unwrap(), "-f", "Main"])
+        .output()
+        .expect("fe classes -f");
+    assert!(
+        cls_out.status.success(),
+        "classes -f failed: {}",
+        String::from_utf8_lossy(&cls_out.stderr)
+    );
+    let cls_json: serde_json::Value =
+        serde_json::from_slice(&cls_out.stdout).expect("parse classes json");
+    assert!(
+        cls_json["data"]["items"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected matching classes for -f Main: {cls_json}"
+    );
+
+    // 2. Batch `decompile <target1> <target2>` (gracefully handles missing target alongside valid one)
+    let first_cls = cls_json["data"]["items"][0]["name"]
+        .as_str()
+        .expect("first class name")
+        .to_string();
+    let dec_out = Command::new(fe_bin())
+        .args([
+            "--no-cache",
+            "decompile",
+            apk.to_str().unwrap(),
+            &first_cls,
+            "com.does.not.Exist",
+        ])
+        .output()
+        .expect("fe batch decompile");
+    assert!(
+        dec_out.status.success(),
+        "batch decompile failed: {}",
+        String::from_utf8_lossy(&dec_out.stderr)
+    );
+    let dec_json: serde_json::Value =
+        serde_json::from_slice(&dec_out.stdout).expect("parse batch decompile json");
+    assert_eq!(dec_json["command"], "decompile_batch");
+    assert_eq!(dec_json["data"]["count"], 2);
+    assert_eq!(dec_json["data"]["succeeded"], 1);
+    assert_eq!(dec_json["data"]["failed"], 1);
+
+    let _ = fs::remove_file(apk);
 }

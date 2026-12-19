@@ -139,9 +139,13 @@ pub(super) fn export_code_stage<P: FnMut(super::ExportProgress) + Send>(
         // Deduplicate package strings FIRST (~10k unique packages instead of 200k PathBufs)
         // then pre-create directories in parallel across Rayon workers.
         let mut unique_pkgs: HashSet<&str> = HashSet::with_capacity(4096);
-        let mut unique_smali_pkgs: HashSet<(&str, Option<&str>)> = HashSet::new();
+        let mut unique_smali_pkgs: HashSet<(String, Option<&str>)> = HashSet::new();
         for (dex_member, targets) in &dex_groups {
-            let dex_dir_name = dex_member.trim_end_matches(".dex");
+            let dex_dir_name = sanitize_filename_segment(
+                &dex_member
+                    .trim_end_matches(".dex")
+                    .replace(['/', '\\', '!'], "_"),
+            );
             for (_, class_name) in targets {
                 let pkg = class_name.rsplit_once('.').map(|(p, _)| p);
                 if let Some(p) = pkg {
@@ -149,10 +153,10 @@ pub(super) fn export_code_stage<P: FnMut(super::ExportProgress) + Send>(
                         unique_pkgs.insert(p);
                     }
                     if opts.export_smali {
-                        unique_smali_pkgs.insert((dex_dir_name, Some(p)));
+                        unique_smali_pkgs.insert((dex_dir_name.clone(), Some(p)));
                     }
                 } else if opts.export_smali {
-                    unique_smali_pkgs.insert((dex_dir_name, None));
+                    unique_smali_pkgs.insert((dex_dir_name.clone(), None));
                 }
             }
         }
@@ -270,7 +274,11 @@ pub(super) fn export_code_stage<P: FnMut(super::ExportProgress) + Send>(
                 }
                 return;
             };
-            let dex_dir_name = dex_member.trim_end_matches(".dex");
+            let dex_dir_name = sanitize_filename_segment(
+                &dex_member
+                    .trim_end_matches(".dex")
+                    .replace(['/', '\\', '!'], "_"),
+            );
 
             // Optional `--merge-inner`: group direct inner/lambda classes into their outer class
             // (matching `fe dec` output structure) while keeping Smali 1:1 per class.
@@ -424,7 +432,7 @@ pub(super) fn export_code_stage<P: FnMut(super::ExportProgress) + Send>(
                     });
                     if let Some(rel) = safe_class_rel_path(class_name, "smali")
                         && write_file_fast(
-                            &smali_root.join(dex_dir_name).join(rel),
+                            &smali_root.join(&dex_dir_name).join(rel),
                             smali_buf.as_bytes(),
                         )
                         .is_ok()

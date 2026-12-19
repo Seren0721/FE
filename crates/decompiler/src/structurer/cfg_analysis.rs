@@ -515,10 +515,17 @@ pub(super) fn coalesce_try_regions(code: &MethodCode) -> Vec<MergedTryRegion> {
 
     type HandlerKey = Vec<(Option<String>, u32)>;
     let handler_key = |handlers: &[dex_core::CatchHandler]| -> HandlerKey {
-        handlers
+        let mut list: HandlerKey = handlers
             .iter()
             .map(|h| (h.exception_type.clone(), h.handler_pc))
-            .collect()
+            .collect();
+        // Order typed catch clauses canonically while keeping catch-all (`None`) last.
+        list.sort_by(|a, b| match (&a.0, &b.0) {
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            _ => a.cmp(b),
+        });
+        list
     };
 
     let mut merged: Vec<(MergedTryRegion, HandlerKey)> = Vec::new();
@@ -526,21 +533,26 @@ pub(super) fn coalesce_try_regions(code: &MethodCode) -> Vec<MergedTryRegion> {
         let key = handler_key(&tr.handlers);
         if let Some((prev, prev_key)) = merged.last_mut()
             && *prev_key == key
-            && tr.start_pc >= prev.end_pc
-            && tr.start_pc.saturating_sub(prev.end_pc) <= 32
         {
-            let gap_has_handler = all_handler_pcs
-                .iter()
-                .any(|&hpc| hpc >= prev.end_pc && hpc < tr.start_pc);
-            let gap_non_throwing = !gap_has_handler
-                && code
-                    .insns
-                    .iter()
-                    .filter(|ins| !ins.is_payload && ins.pc >= prev.end_pc && ins.pc < tr.start_pc)
-                    .all(|ins| is_non_throwing_dalvik_opcode(ins.opcode));
-            if gap_non_throwing {
+            // Merge overlapping/duplicate try spans sharing identical handlers immediately.
+            if tr.start_pc <= prev.end_pc {
                 prev.end_pc = prev.end_pc.max(tr.end_pc);
                 continue;
+            }
+            if tr.start_pc.saturating_sub(prev.end_pc) <= 64 {
+                let gap_has_handler = all_handler_pcs
+                    .iter()
+                    .any(|&hpc| hpc >= prev.end_pc && hpc < tr.start_pc);
+                let gap_non_throwing = !gap_has_handler
+                    && code
+                        .insns
+                        .iter()
+                        .filter(|ins| !ins.is_payload && ins.pc >= prev.end_pc && ins.pc < tr.start_pc)
+                        .all(|ins| is_non_throwing_dalvik_opcode(ins.opcode));
+                if gap_non_throwing {
+                    prev.end_pc = prev.end_pc.max(tr.end_pc);
+                    continue;
+                }
             }
         }
         merged.push((

@@ -169,7 +169,7 @@ impl ApkSession {
 
         // 4. Parallel scan across all DEXs for interface implementors
         let target_desc = format!("L{};", target.replace('.', "/"));
-        let dex_entries = self.archive.dex_entries();
+        let dex_entries = self.archive.all_dex_entries();
         let impl_names: Vec<(String, String)> = dex_entries
             .par_iter()
             .flat_map(|entry| {
@@ -241,7 +241,7 @@ impl ApkSession {
     pub(crate) fn ensure_string_pool(&self) -> &[(String, String)] {
         self.string_pool_cache
             .get_or_init(|| {
-                let dex_entries = self.archive.dex_entries();
+                let dex_entries = self.archive.all_dex_entries();
                 let per_dex: Vec<Vec<(u8, String, String)>> = dex_entries
                     .par_iter()
                     .map(|entry| {
@@ -361,7 +361,7 @@ impl ApkSession {
         let started = Instant::now();
         let q = query.trim();
         let lim = limit.clamp(1, 500);
-        let dex_entries = self.archive.dex_entries();
+        let dex_entries = self.archive.all_dex_entries();
 
         let mut all_entries: Vec<DecryptedStringEntry> = dex_entries
             .par_iter()

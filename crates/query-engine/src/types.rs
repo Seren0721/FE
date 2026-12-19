@@ -1,6 +1,6 @@
 //! Public query requests, response envelopes, anomaly/coverage-gap diagnostics, and DTO types.
 
-use apk_container::{ContainerAnomaly, ContainerError};
+use apk_container::{ContainerAnomaly, ContainerError, EmbeddedPluginInfo};
 use axml_arsc::{
     AxmlAnomaly, ComponentExportSummary, ComponentInfo, DeepLinkRoute, ManifestInfo, ResourceEntry,
     ResourcePackageSummary,
@@ -187,6 +187,14 @@ pub struct InspectSummary {
     pub total_class_count: usize,
     pub native_libs_by_abi: BTreeMap<String, Vec<String>>,
     pub top_packages: Vec<PackageBucket>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub plugin_dex_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_plugins: Vec<EmbeddedPluginInfo>,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Copy, Default)]

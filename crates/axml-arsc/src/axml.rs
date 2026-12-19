@@ -815,6 +815,75 @@ fn indent(out: &mut String, depth: usize) {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AxmlResourceRef {
+    pub element: String,
+    pub owner_tag: Option<String>,
+    pub owner_name: Option<String>,
+    pub attr_name: String,
+    pub event_index: u32,
+}
+
+/// Scans a binary AXML document for attributes referencing `target_rid` (`@0x...` or `?0x...`).
+/// Performs a fast 4-byte little-endian pre-check before decoding so bulk `res/**/*.xml` scans stay cheap.
+pub fn find_axml_resource_refs(raw: &[u8], target_rid: u32) -> Vec<AxmlResourceRef> {
+    let needle = target_rid.to_le_bytes();
+    if !raw.windows(4).any(|w| w == needle) {
+        return Vec::new();
+    }
+    let Ok(doc) = decode_axml(raw) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    let mut stack: Vec<(String, Option<String>)> = Vec::new();
+    for (idx, ev) in doc.events.into_iter().enumerate() {
+        match ev {
+            AxmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                let elem_name_attr = attributes
+                    .iter()
+                    .find(|a| a.name == "name")
+                    .and_then(|a| a.value.as_str())
+                    .map(str::to_string);
+                stack.push((name.clone(), elem_name_attr));
+                let owner = stack.iter().rev().find(|(tag, nm)| {
+                    nm.is_some()
+                        && matches!(
+                            tag.as_str(),
+                            "activity"
+                                | "activity-alias"
+                                | "service"
+                                | "receiver"
+                                | "provider"
+                                | "application"
+                        )
+                });
+                for attr in &attributes {
+                    let matched = match attr.value {
+                        AxmlValue::Reference(r) | AxmlValue::Attribute(r) => r == target_rid,
+                        _ => false,
+                    };
+                    if matched {
+                        hits.push(AxmlResourceRef {
+                            element: name.clone(),
+                            owner_tag: owner.map(|(t, _)| t.clone()),
+                            owner_name: owner.and_then(|(_, n)| n.clone()),
+                            attr_name: attr.name.clone(),
+                            event_index: idx as u32,
+                        });
+                    }
+                }
+            }
+            AxmlEvent::EndElement { .. } => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    hits
+}
+
 fn escape_xml(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {

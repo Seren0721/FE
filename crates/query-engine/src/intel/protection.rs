@@ -180,7 +180,7 @@ impl ApkSession {
         // ── 2. Parallel DEX scan (zero-alloc method_ids + string_ids) ──
         let dex_acc = self
             .archive
-            .dex_entries()
+            .all_dex_entries()
             .par_iter()
             .filter_map(|entry| self.get_dex_bytes(&entry.name).ok())
             .map(|(bytes, _)| scan_dex_protection(&bytes))

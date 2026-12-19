@@ -2,7 +2,7 @@
 //! Zero external crate dependencies — supports offline builds.
 
 const SUBCOMMANDS: &[(&str, &str)] = &[
-    ("inspect", "L0 APK 摘要总览 (alias: i)"),
+    ("inspect", "L0 摘要总览含内置/独立插件 DEX-JAR (alias: i)"),
     ("i", "inspect 简写"),
     ("manifest", "解析二进制 AndroidManifest.xml (alias: man)"),
     ("man", "manifest 简写"),
@@ -16,19 +16,19 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("unity", "il2cpp 简写"),
     (
         "classes",
-        "列出 DEX 类支持包名/父类/关键字筛选 (alias: cls)",
+        "列出 DEX 与插件 JAR 类，支持 -p 包名 / -s 父类接口 / -f 关键字筛选 (alias: cls)",
     ),
     ("cls", "classes 简写"),
     ("outline", "L2 类骨架摘要 (alias: ol)"),
     ("ol", "outline 简写"),
-    ("decompile", "反编译类或方法为 Java 伪代码 (alias: dec)"),
+    ("decompile", "反编译类或方法为 Java 伪代码，支持多目标批量与 DEX-JAR (alias: dec)"),
     ("dec", "decompile 简写"),
     (
         "disasm",
         "反汇编为 Smali，支持 CFG 与原始字节码 (alias: dis)",
     ),
     ("dis", "disasm 简写"),
-    ("xref", "查询全局交叉引用 XRef"),
+    ("xref", "查询交叉引用 XRef (宿主+插件 DEX、Manifest 与 res XML)"),
     ("callgraph", "有界 BFS 方法调用图 (alias: cg)"),
     ("cg", "callgraph 简写"),
     ("hierarchy", "类继承树与全 DEX 接口实现 (alias: hier)"),
@@ -43,7 +43,7 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("recent", "查看或管理最近打开的 APK 项目列表 (ls / pin / rm / clear)"),
     ("rules", "管理与导入导出自定义 SAST 规则集 (ls / import / export / init / rm)"),
     ("intel", "自动化应用情报画像与 SDK 识别"),
-    ("audit", "深度静态安全审计 (SAST/跨方法污点流/自定义 YAML·JSON 规则/攻击面)"),
+    ("audit", "深度静态安全审计 (SAST/污点流/跨组件攻击链/插件 DEX/自定义规则)"),
     ("diff", "双版本 APK 静态补丁对比"),
     ("deobf", "ProGuard 映射导入或语义反混淆 (@SerializedName/TAG/SourceFile)"),
     ("annotate", "管理批注/重命名/书签与 JSON 同步 (alias: note)"),

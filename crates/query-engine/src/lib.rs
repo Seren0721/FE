@@ -43,14 +43,14 @@ pub use workspace_db::{
     DEFAULT_CACHE_MAX_MB, DEFAULT_CACHE_TTL_DAYS, IndexedXRef, SearchHit,
 };
 
-pub use apk_container::SigningIdentityRequest;
+pub use apk_container::{EmbeddedPluginInfo, SigningIdentityRequest};
 pub use audit::{
-    AttackSurfaceLead, AuditOptions, CodeAuditFinding, CustomAuditRule, CustomRuleEntry,
-    CustomRulesListReport, EndpointFinding, ExportRulesReport, ImportRulesReport, NativeAuditItem,
-    RuleFileSummary, RuleFindingGroup, SecretFinding, SecurityAuditReport, TaintFlowFinding,
-    default_custom_rules_dir, delete_custom_rule_file, export_custom_rules,
-    export_custom_rules_to_file, import_custom_rules_file, import_custom_rules_from_str,
-    init_starter_rules_file, list_custom_rules,
+    AttackChainFinding, AttackChainStage, AttackSurfaceLead, AuditOptions, CodeAuditFinding,
+    CustomAuditRule, CustomRuleEntry, CustomRulesListReport, EndpointFinding, ExportRulesReport,
+    ImportRulesReport, NativeAuditItem, RuleFileSummary, RuleFindingGroup, SecretFinding,
+    SecurityAuditReport, TaintFlowFinding, default_custom_rules_dir, delete_custom_rule_file,
+    export_custom_rules, export_custom_rules_to_file, import_custom_rules_file,
+    import_custom_rules_from_str, init_starter_rules_file, list_custom_rules,
 };
 pub use axml_arsc::{ArscAppliedPatch, ArscPatchOp, parse_values_xml_patches};
 pub use budget::{BudgetConfig, serialize_with_budget};
@@ -122,6 +122,7 @@ pub(crate) struct CachedArsc {
 }
 
 type DexCacheMap = HashMap<String, (u64, Arc<Vec<u8>>)>;
+type PluginJarCacheMap = HashMap<String, (u64, Arc<ApkArchive>)>;
 
 static CONFIGURED_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -158,6 +159,7 @@ pub struct ApkSession {
     pub(crate) ephemeral_cache_dir: Option<PathBuf>,
     dex_cache: RwLock<DexCacheMap>,
     dex_cache_tick: AtomicU64,
+    plugin_jar_cache: RwLock<PluginJarCacheMap>,
     fast_index: OnceLock<CachedDexIndex>,
     arsc_cache: OnceLock<CachedArsc>,
     pub(crate) tree_cache: OnceLock<tree::CachedTreeIndex>,
@@ -182,6 +184,7 @@ impl ApkSession {
             ephemeral_cache_dir: None,
             dex_cache: RwLock::new(HashMap::new()),
             dex_cache_tick: AtomicU64::new(0),
+            plugin_jar_cache: RwLock::new(HashMap::new()),
             fast_index: OnceLock::new(),
             arsc_cache: OnceLock::new(),
             tree_cache: OnceLock::new(),
@@ -198,6 +201,7 @@ impl ApkSession {
             ephemeral_cache_dir: None,
             dex_cache: RwLock::new(HashMap::new()),
             dex_cache_tick: AtomicU64::new(0),
+            plugin_jar_cache: RwLock::new(HashMap::new()),
             fast_index: OnceLock::new(),
             arsc_cache: OnceLock::new(),
             tree_cache: OnceLock::new(),
@@ -247,9 +251,22 @@ impl ApkSession {
             *tick = self.dex_cache_tick.fetch_add(1, Ordering::Relaxed);
             return Ok((Arc::clone(buf), Vec::new()));
         }
-        let (cow, read_anoms) = self.archive.read_entry_by_name(member, self.read_limits)?;
-        let anoms: Vec<Anomaly> = read_anoms.iter().map(Anomaly::from).collect();
-        let arc = Arc::new(cow.into_owned());
+        let (arc, anoms) = if let Some((outer, inner)) = member.split_once('!')
+            && self.archive.find_entry(member).is_none()
+        {
+            let nested = self.get_cached_plugin_archive(outer)?;
+            let (cow, read_anoms) = nested.read_entry_by_name(inner, self.read_limits)?;
+            (
+                Arc::new(cow.into_owned()),
+                read_anoms.iter().map(Anomaly::from).collect::<Vec<_>>(),
+            )
+        } else {
+            let (cow, read_anoms) = self.archive.read_entry_by_name(member, self.read_limits)?;
+            (
+                Arc::new(cow.into_owned()),
+                read_anoms.iter().map(Anomaly::from).collect::<Vec<_>>(),
+            )
+        };
         if let Ok(mut guard) = self.dex_cache.write() {
             // Bounded 32-entry LRU eviction: drop only the single least-recently-used DEX buffer.
             if !guard.contains_key(member)
@@ -267,12 +284,37 @@ impl ApkSession {
         Ok((arc, anoms))
     }
 
+    fn get_cached_plugin_archive(&self, outer_name: &str) -> Result<Arc<ApkArchive>, QueryError> {
+        if let Ok(mut guard) = self.plugin_jar_cache.write()
+            && let Some((tick, arc)) = guard.get_mut(outer_name)
+        {
+            *tick = self.dex_cache_tick.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::clone(arc));
+        }
+        let opened = Arc::new(self.archive.open_nested_archive(outer_name)?);
+        if let Ok(mut guard) = self.plugin_jar_cache.write() {
+            if !guard.contains_key(outer_name)
+                && guard.len() >= 4
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+            let seq = self.dex_cache_tick.fetch_add(1, Ordering::Relaxed);
+            guard.insert(outer_name.to_string(), (seq, Arc::clone(&opened)));
+        }
+        Ok(opened)
+    }
+
     /// Builds the lightweight in-memory class-to-DEX index ONCE in parallel using Rayon.
+    /// Automatically covers both root `classes*.dex` and embedded plugin DEXs (`assets/**/*.jar|apk|zip|dex`).
     pub(crate) fn ensure_fast_dex_index(&self) -> &CachedDexIndex {
         self.fast_index.get_or_init(|| {
             use rayon::prelude::*;
 
-            let dex_entries = self.archive.dex_entries();
+            let dex_entries = self.archive.all_dex_entries();
             if dex_entries.is_empty() {
                 return CachedDexIndex {
                     dex_files: Vec::new(),
@@ -447,7 +489,7 @@ impl ApkSession {
         let index_mode = db
             .index_mode()
             .unwrap_or_else(|| if full_mode { "full" } else { "lean" }.to_string());
-        let dex_count = self.archive.dex_entries().len();
+        let dex_count = self.archive.all_dex_entries().len();
         let class_count = db
             .indexed_class_count()
             .unwrap_or_else(|| self.ensure_fast_dex_index().classes.len());
@@ -565,6 +607,20 @@ impl ApkSession {
             }
         }
 
+        let embedded_plugins = self.archive.embedded_plugins().to_vec();
+        let plugin_dex_count = self.archive.plugin_dex_entries().len();
+        anomalies.extend(self.archive.plugin_anomalies().iter().map(Anomaly::from));
+        for p in &embedded_plugins {
+            if let Some(ref reason) = p.skipped_reason {
+                coverage_gaps.push(CoverageGap {
+                    location: format!("file:{}", p.path),
+                    kind: "embedded_plugin_skipped".into(),
+                    message: format!("embedded plugin {} could not be mounted: {reason}", p.path),
+                    hint: "Inspect the nested plugin file separately or raise budget if needed".into(),
+                });
+            }
+        }
+
         let sha = self.archive.sha256().to_string();
         let canonical_apk_id = format!("apk:{}", &sha[..16]);
 
@@ -585,6 +641,8 @@ impl ApkSession {
                 total_class_count: fast.classes.len(),
                 native_libs_by_abi,
                 top_packages: fast.top_packages.clone(),
+                plugin_dex_count,
+                embedded_plugins,
             },
             anomalies,
             coverage_gaps,

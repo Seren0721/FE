@@ -249,7 +249,7 @@ impl ApkSession {
 type DexFingerprintChunk = Vec<(String, Vec<(String, u64)>)>;
 
 fn collect_apk_fingerprints(session: &ApkSession) -> HashMap<String, HashMap<String, u64>> {
-    let dex_entries = session.archive.dex_entries();
+    let dex_entries = session.archive.all_dex_entries();
     let chunks: Vec<DexFingerprintChunk> = dex_entries
         .par_iter()
         .map(|entry| {

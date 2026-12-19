@@ -67,15 +67,15 @@ export async function pickApkFileNative(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const selected = await openNativeDialog({
     title: biStatic(
-      "选择 Android 包或 DEX 文件 (.apk / .xapk / .apks / .aab / .dex / .aar)",
-      "Select Android package or DEX file (.apk / .xapk / .apks / .aab / .dex / .aar)",
+      "选择 Android 包、DEX 或插件 JAR (.apk / .xapk / .apks / .aab / .dex / .jar / .aar)",
+      "Select Android package, DEX, or plugin JAR (.apk / .xapk / .apks / .aab / .dex / .jar / .aar)",
     ),
     multiple: false,
     directory: false,
     filters: [
       {
         name: biStatic("Android 逆向目标", "Android Targets"),
-        extensions: ["apk", "apks", "xapk", "apkm", "aab", "dex", "aar"],
+        extensions: ["apk", "apks", "xapk", "apkm", "aab", "dex", "jar", "aar"],
       },
     ],
   });
@@ -239,7 +239,7 @@ export async function subscribeNativeFileDrop(
     } else if (event.payload.type === "drop") {
       onHoverChange(false);
       const apk =
-        event.payload.paths.find((p) => /\.(apk|apks|xapk|apkm|aab|dex|aar)$/i.test(p)) ??
+        event.payload.paths.find((p) => /\.(apk|apks|xapk|apkm|aab|dex|jar|aar)$/i.test(p)) ??
         event.payload.paths[0];
       if (apk) onDropPath(apk);
     }

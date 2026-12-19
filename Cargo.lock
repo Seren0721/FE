@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "android-framework-db"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "anstream"
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "apk-container"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fe-fixtures",
  "flate2",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "axml-arsc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android-framework-db",
  "fe-fixtures",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "decompiler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dex-core",
  "fe-fixtures",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "dex-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fe-fixtures",
  "serde",
@@ -259,7 +259,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elf-meta"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fe-fixtures",
  "serde",
@@ -280,7 +280,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fe-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apk-container",
  "clap",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "fe-fixtures"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "sha2",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "query-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android-framework-db",
  "apk-container",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",

@@ -1168,7 +1168,7 @@ pub fn evaluate_custom_rules(
 
     // 4. DEX string & DEX method-call rules (parallel per DEX)
     if !dex_string_rules.is_empty() || !dex_call_rules.is_empty() {
-        let dex_entries = session.archive.dex_entries();
+        let dex_entries = session.archive.all_dex_entries();
         let dex_hits: Vec<CodeAuditFinding> = dex_entries
             .par_iter()
             .flat_map(|entry| {

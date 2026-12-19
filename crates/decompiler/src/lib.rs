@@ -45,7 +45,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
-pub const ENGINE_VERSION: &str = "fe-decompiler-1.3";
+pub const ENGINE_VERSION: &str = "fe-decompiler-1.4";
 
 /// Parses standard Kotlin `@kotlin.coroutines.jvm.internal.DebugMetadata` annotations
 /// (`f = "File.kt"`, `l = {91, 95, ...}`, `n = {...}`, `s = {"L$0", "L$1", ...}`) to recover

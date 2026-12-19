@@ -1,5 +1,6 @@
 pub mod ec_crypto;
 pub mod keystore;
+mod plugins;
 mod repack;
 pub mod rsa_crypto;
 mod signature;
@@ -10,6 +11,7 @@ pub use keystore::{
     LoadedSigningIdentity, SigningIdentityRequest, SigningKey, load_keystore_from_bytes,
     load_keystore_identity, load_signing_identity_unified,
 };
+pub use plugins::EmbeddedPluginInfo;
 pub use repack::{RepackSummary, SignSummary, repack_apk, sign_apk_v1_v2, sign_apk_v1_v2_with_key};
 pub use rsa_crypto::{RsaHashAlg, RsaPrivateKey, load_or_create_signing_identity};
 pub use signature::{SchemeSignerInfo, SignatureReport, V1SignatureSummary};
@@ -24,6 +26,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 use thiserror::Error;
 
 const EOCD_SIG: u32 = 0x0605_4b50;
@@ -144,6 +147,8 @@ pub struct ApkArchive {
     has_apk_sig_block: bool,
     cd_offset: u64,
     eocd_offset: u64,
+    /// Lazily discovered embedded plugin DEX containers (`assets/**/*.{jar,apk,zip,dex}`, `res/raw/*`).
+    plugin_index: OnceLock<plugins::PluginIndex>,
 }
 
 impl ApkArchive {
@@ -281,6 +286,7 @@ impl ApkArchive {
             has_apk_sig_block: false,
             cd_offset: 0,
             eocd_offset: 0,
+            plugin_index: OnceLock::new(),
         })
     }
 
@@ -318,6 +324,7 @@ impl ApkArchive {
                 has_apk_sig_block: false,
                 cd_offset: 0,
                 eocd_offset: 0,
+                plugin_index: OnceLock::new(),
             });
         }
 
@@ -354,7 +361,62 @@ impl ApkArchive {
             archive.apply_aar_projection();
         }
 
+        // 5. Standalone Android DEX-JAR / ZIP containing arbitrarily named `.dex` files (e.g. `plugin.dex`)
+        if !archive.name_index.contains_key("AndroidManifest.xml")
+            && archive.dex_entries().is_empty()
+        {
+            archive.apply_dex_jar_projection();
+        }
+
         Ok(archive)
+    }
+
+    fn apply_dex_jar_projection(&mut self) {
+        let mut dex_candidates: Vec<ZipEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                !e.is_dir()
+                    && !e.is_symlink
+                    && !e.is_unsafe_path
+                    && self.name_index.get(&e.name) == Some(&e.index)
+                    && e.name.to_ascii_lowercase().ends_with(".dex")
+                    && !e.name.to_ascii_lowercase().starts_with("assets/")
+                    && !e.name.to_ascii_lowercase().starts_with("res/raw/")
+            })
+            .cloned()
+            .collect();
+        if dex_candidates.is_empty() {
+            return;
+        }
+        dex_candidates.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut projected = 0u32;
+        for entry in dex_candidates {
+            // Confirm genuine Dalvik DEX magic before projecting.
+            let is_dex = self
+                .read_entry(&entry, ReadLimits::default())
+                .is_ok_and(|(b, _)| b.len() >= 8 && &b[0..4] == b"dex\n" && b[7] == 0);
+            if !is_dex {
+                continue;
+            }
+            projected += 1;
+            let alias = if projected == 1 {
+                "classes.dex".to_string()
+            } else {
+                format!("classes{projected}.dex")
+            };
+            if !self.name_index.contains_key(&alias) {
+                let idx = self.entries.len();
+                let mut cloned = entry;
+                cloned.index = idx;
+                cloned.name = alias.clone();
+                self.name_index.insert(alias, idx);
+                self.entries.push(cloned);
+            }
+        }
+        if projected > 0 {
+            self.container_kind = "dex_jar".into();
+        }
     }
 
     fn apply_aab_projection(&mut self) {
@@ -583,6 +645,7 @@ impl ApkArchive {
             has_apk_sig_block: base_sig_block,
             cd_offset: base_cd_offset,
             eocd_offset: base_eocd_offset,
+            plugin_index: OnceLock::new(),
         })
     }
 
@@ -797,6 +860,7 @@ impl ApkArchive {
             has_apk_sig_block,
             cd_offset,
             eocd_offset: eocd_pos as u64,
+            plugin_index: OnceLock::new(),
         })
     }
 
@@ -851,6 +915,42 @@ impl ApkArchive {
         dexes.retain(|(_, e)| self.name_index.get(&e.name) == Some(&e.index));
         dexes.sort_by_key(|(ord, _)| *ord);
         dexes.into_iter().map(|(_, e)| e).collect()
+    }
+
+    fn ensure_plugin_index(&self) -> &plugins::PluginIndex {
+        self.plugin_index
+            .get_or_init(|| plugins::discover_embedded_plugins(self))
+    }
+
+    /// Returns metadata for embedded plugin DEX containers discovered under `assets/` and `res/raw/`.
+    pub fn embedded_plugins(&self) -> &[EmbeddedPluginInfo] {
+        &self.ensure_plugin_index().plugins
+    }
+
+    /// Returns virtual DEX entries mounted from embedded plugins (e.g. `assets/plugins/foo.jar!classes.dex`).
+    pub fn plugin_dex_entries(&self) -> Vec<&ZipEntry> {
+        self.ensure_plugin_index().dex_entries.iter().collect()
+    }
+
+    /// Returns all analyzable DEX entries: root `classes*.dex` followed by embedded plugin DEXs.
+    pub fn all_dex_entries(&self) -> Vec<&ZipEntry> {
+        let mut all = self.dex_entries();
+        all.extend(self.ensure_plugin_index().dex_entries.iter());
+        all
+    }
+
+    /// Opens a nested plugin ZIP/JAR/APK container (`assets/plugins/foo.jar`) for cached multi-DEX reads.
+    pub fn open_nested_archive(&self, outer_name: &str) -> Result<Self, ContainerError> {
+        let outer = self
+            .find_entry(outer_name)
+            .ok_or_else(|| ContainerError::EntryNotFound(outer_name.to_string()))?;
+        let (bytes, _) = self.read_entry(outer, plugins::plugin_read_limits())?;
+        Self::parse_zip_only(Backing::Bytes(bytes.into_owned()))
+    }
+
+    /// Returns container anomalies discovered while mounting embedded plugins (if initialized).
+    pub fn plugin_anomalies(&self) -> &[ContainerAnomaly] {
+        &self.ensure_plugin_index().anomalies
     }
 
     /// Returns all native shared library entries matching `lib/<abi>/*.so`.
@@ -1017,10 +1117,14 @@ impl ApkArchive {
         name: &str,
         limits: ReadLimits,
     ) -> Result<(Cow<'_, [u8]>, Vec<ContainerAnomaly>), ContainerError> {
-        let entry = self
-            .find_entry(name)
-            .ok_or_else(|| ContainerError::EntryNotFound(name.to_string()))?;
-        self.read_entry(entry, limits)
+        if let Some(entry) = self.find_entry(name) {
+            return self.read_entry(entry, limits);
+        }
+        if let Some((outer, inner)) = name.split_once('!') {
+            let (bytes, anoms) = plugins::read_nested_entry_bytes(self, outer, inner, limits)?;
+            return Ok((Cow::Owned(bytes), anoms));
+        }
+        Err(ContainerError::EntryNotFound(name.to_string()))
     }
 }
 
@@ -1294,5 +1398,66 @@ mod tests {
             aar_arch.native_lib_entries()[0].name,
             "lib/arm64-v8a/libsdk.so"
         );
+    }
+
+    #[test]
+    fn discovers_and_reads_embedded_plugin_jars_and_dexes() {
+        let primary_dex = fe_fixtures::sample_primary_dex();
+        let secondary_dex = fe_fixtures::sample_secondary_dex();
+
+        let mut plugin_jar = fe_fixtures::SyntheticApkBuilder::new();
+        plugin_jar.add_stored("classes.dex", &secondary_dex);
+
+        let mut plain_zip = fe_fixtures::SyntheticApkBuilder::new();
+        plain_zip.add_stored("readme.txt", b"not a dex plugin");
+
+        let mut apk = fe_fixtures::SyntheticApkBuilder::new();
+        apk.add_stored("classes.dex", &primary_dex);
+        apk.add_deflated("assets/plugins/feature_a.jar", &plugin_jar.build());
+        apk.add_stored("assets/extra/loose.dex", &secondary_dex);
+        apk.add_stored("assets/data/bundle.zip", &plain_zip.build());
+
+        let archive = ApkArchive::from_bytes(apk.build()).expect("open apk with plugins");
+        // Root dex_entries() stays strictly root-only so repack/65K checks never corrupt plugins.
+        assert_eq!(archive.dex_entries().len(), 1);
+        assert_eq!(archive.dex_entries()[0].name, "classes.dex");
+
+        // Embedded plugin jars & loose dexes mount automatically; non-DEX zips are ignored silently.
+        let plugins = archive.embedded_plugins();
+        assert_eq!(plugins.len(), 2, "expected 2 DEX plugins, got {plugins:?}");
+        assert_eq!(archive.plugin_dex_entries().len(), 2);
+        assert_eq!(archive.all_dex_entries().len(), 3);
+
+        let virtual_name = "assets/plugins/feature_a.jar!classes.dex";
+        let (raw, _) = archive
+            .read_entry_by_name(virtual_name, ReadLimits::default())
+            .expect("read nested plugin dex");
+        assert_eq!(raw.as_ref(), secondary_dex.as_slice());
+    }
+
+    #[test]
+    fn opens_standalone_dex_jar_with_arbitrary_dex_names() {
+        let primary_dex = fe_fixtures::sample_primary_dex();
+        let secondary_dex = fe_fixtures::sample_secondary_dex();
+
+        let mut jar = fe_fixtures::SyntheticApkBuilder::new();
+        jar.add_stored("alpha.dex", &primary_dex);
+        jar.add_deflated("sub/beta.dex", &secondary_dex);
+        jar.add_stored("fake.dex", b"not-actually-dex");
+
+        let archive = ApkArchive::from_bytes(jar.build()).expect("open standalone dex jar");
+        assert_eq!(archive.container_kind(), "dex_jar");
+        assert_eq!(archive.dex_entries().len(), 2);
+        assert_eq!(archive.dex_entries()[0].name, "classes.dex");
+        assert_eq!(archive.dex_entries()[1].name, "classes2.dex");
+
+        let (b1, _) = archive
+            .read_entry_by_name("classes.dex", ReadLimits::default())
+            .expect("read projected classes.dex");
+        let (b2, _) = archive
+            .read_entry_by_name("classes2.dex", ReadLimits::default())
+            .expect("read projected classes2.dex");
+        assert_eq!(b1.as_ref(), primary_dex.as_slice());
+        assert_eq!(b2.as_ref(), secondary_dex.as_slice());
     }
 }

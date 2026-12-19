@@ -60,13 +60,13 @@ impl ApkSession {
 
         let mut anomalies = Vec::new();
         let mut coverage_gaps = Vec::new();
-        let dex_entries = self.archive.dex_entries();
+        let dex_entries = self.archive.all_dex_entries();
 
         if dex_entries.is_empty() {
             coverage_gaps.push(CoverageGap {
                 location: "apk:dex".into(),
                 kind: "no_standard_dex_found".into(),
-                message: "APK contains no root classes*.dex entries; index contains 0 DEX classes"
+                message: "APK contains no root classes*.dex or embedded plugin DEX entries; index contains 0 DEX classes"
                     .into(),
                 hint: "Check packed DEX loaders or split APK siblings".into(),
             });
@@ -95,7 +95,10 @@ impl ApkSession {
         // Tier 1 Streaming Parallel Scan across DEX files in bounded 2-DEX windows:
         // scans at most 2 DEX files concurrently, flushes directly into SQLite, and immediately
         // frees raw DEX bytes + XRef/FTS vectors so peak RSS stays bounded (~400 MB vs 3+ GB).
+        // Deduplicate string literals globally via 64-bit hashes so repeated strings across
+        // 20+ MultiDEX / plugin shards are indexed only once in FTS5.
         let mut total_class_count: usize = 0;
+        let mut global_seen_strings: HashSet<u64> = HashSet::new();
         for window in dex_entries.chunks(2) {
             let dex_results: Vec<DexScanChunk> = window
                 .par_iter()
@@ -105,8 +108,21 @@ impl ApkSession {
                 total_class_count += chunk.class_count;
                 anomalies.extend(chunk.anomalies);
                 coverage_gaps.extend(chunk.gaps);
+                let dedup_docs: Vec<FtsDocument> = chunk
+                    .fts_docs
+                    .into_iter()
+                    .filter(|doc| {
+                        if doc.scope != "strings" {
+                            return true;
+                        }
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        doc.body.hash(&mut h);
+                        global_seen_strings.insert(h.finish())
+                    })
+                    .collect();
                 writer
-                    .push_chunk(&chunk.xrefs, &chunk.fts_docs)
+                    .push_chunk(&chunk.xrefs, &dedup_docs)
                     .map_err(|e| QueryError::Internal(format!("workspace db write failed: {e}")))?;
             }
         }
@@ -292,15 +308,22 @@ fn scan_single_dex(session: &ApkSession, member: &str, full_mode: bool) -> DexSc
         if is_android_r {
             continue;
         }
+        let sup = summary
+            .super_class
+            .as_deref()
+            .filter(|&s| s != "java.lang.Object")
+            .unwrap_or("");
         chunk.fts_docs.push(FtsDocument {
             scope: "classes".into(),
             canonical_id: summary.canonical_id,
             title: summary.name,
-            body: format!(
-                "{} {}",
-                summary.super_class.as_deref().unwrap_or(""),
+            body: if summary.interfaces.is_empty() {
+                sup.to_string()
+            } else if sup.is_empty() {
                 summary.interfaces.join(" ")
-            ),
+            } else {
+                format!("{sup} {}", summary.interfaces.join(" "))
+            },
         });
     }
 

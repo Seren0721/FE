@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "android-framework-db"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "anyhow"
@@ -44,7 +44,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apk-container"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "memmap2",
@@ -102,7 +102,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "axml-arsc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android-framework-db",
  "serde",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "decompiler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dex-core",
  "serde",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "dex-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -746,7 +746,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elf-meta"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "fe-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "query-engine",
  "serde",
@@ -2345,7 +2345,7 @@ dependencies = [
 
 [[package]]
 name = "query-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "android-framework-db",
  "apk-container",
@@ -4167,7 +4167,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workspace-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",

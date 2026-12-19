@@ -94,8 +94,18 @@ impl ApkSession {
     /// - Always in `--no-cache` / ephemeral sessions (never build a 1 GB temp DB just to delete it).
     /// - Automatically on large APKs (>15,000 classes) when persistent SQLite index is not built yet.
     /// - Automatically when querying body-level xref kinds (`field_read`/`field_write`/`string_ref`/`resource_ref`)
-    ///   against a `lean` SQLite index that intentionally omits them.
-    fn should_use_direct_dex_fast_path(&self, kind_filter: Option<&str>) -> bool {
+    ///   OR targeting a resource ID/name (`res:0x...`, `@xml/...`, `0x7f...`) against a `lean` SQLite index
+    ///   (so resource XRefs always resolve across DEX bytecode, `AndroidManifest.xml`, and `res/**/*.xml`).
+    fn should_use_direct_dex_fast_path(
+        &self,
+        kind_filter: Option<&str>,
+        to_id: Option<&str>,
+    ) -> bool {
+        if let Some(to) = to_id
+            && self.is_resource_selector(to)
+        {
+            return true;
+        }
         if self.ephemeral_cache_dir.is_some() {
             return true;
         }
@@ -109,10 +119,106 @@ impl ApkSession {
         ) && self.is_persistent_index_lean()
     }
 
+    fn is_resource_selector(&self, raw: &str) -> bool {
+        let q = raw.trim();
+        if q.starts_with("res:") || q.starts_with('@') {
+            return true;
+        }
+        if let Some(hex) = q.strip_prefix("0x").or_else(|| q.strip_prefix("0X")) {
+            return hex.len() == 8
+                && u32::from_str_radix(hex, 16).is_ok_and(|v| v >= 0x7f00_0000);
+        }
+        false
+    }
+
+    fn resolve_resource_target(&self, raw: &str) -> Option<(u32, String)> {
+        let q = raw.trim();
+        let body = q
+            .strip_prefix("res:")
+            .or_else(|| q.strip_prefix('@'))
+            .unwrap_or(q);
+        if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"))
+            && (q.starts_with("res:") || hex.len() == 8)
+            && let Ok(rid) = u32::from_str_radix(hex, 16)
+            && rid >= 0x7f00_0000
+        {
+            return Some((rid, format!("res:0x{rid:08x}")));
+        }
+        if q.starts_with("res:") || q.starts_with('@') {
+            let arsc = self.get_cached_arsc();
+            if let Some(table) = arsc.table.as_deref() {
+                for entry in table.entries.values() {
+                    if entry.full_name.eq_ignore_ascii_case(body)
+                        || entry.entry_name.eq_ignore_ascii_case(body)
+                    {
+                        return Some((entry.id, entry.canonical_id.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_xml_resource_refs(&self, target_rid: u32, target_cid: &str, limit: usize) -> Vec<IndexedXRef> {
+        let mut out = Vec::new();
+        // 1. AndroidManifest.xml (e.g. FileProvider `android:resource="@xml/provider_paths"`, icons, labels)
+        if let Ok((raw, _)) = self
+            .archive
+            .read_entry_by_name("AndroidManifest.xml", self.read_limits)
+        {
+            for r in axml_arsc::find_axml_resource_refs(&raw, target_rid) {
+                let from_id = match (r.owner_tag.as_deref(), r.owner_name.as_deref()) {
+                    (Some(otag), Some(oname)) => {
+                        format!("manifest:{otag}:{oname}#{}:android:{}", r.element, r.attr_name)
+                    }
+                    _ => format!("manifest:{}#android:{}", r.element, r.attr_name),
+                };
+                out.push(IndexedXRef {
+                    from_id,
+                    to_id: target_cid.to_string(),
+                    kind: "resource_ref".into(),
+                    dex: "AndroidManifest.xml".into(),
+                    pc: r.event_index,
+                });
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        // 2. Binary XML files under `res/` (fast 4-byte pre-check skips non-matching XMLs immediately)
+        for entry in self.archive.entries() {
+            if out.len() >= limit {
+                break;
+            }
+            if entry.is_dir()
+                || !entry.name.starts_with("res/")
+                || !entry.name.ends_with(".xml")
+                || entry.uncompressed_size > 2 * 1024 * 1024
+            {
+                continue;
+            }
+            if let Ok((raw, _)) = self.archive.read_entry(entry, self.read_limits) {
+                for r in axml_arsc::find_axml_resource_refs(&raw, target_rid) {
+                    out.push(IndexedXRef {
+                        from_id: format!("xml:{}#{}@{}", entry.name, r.element, r.attr_name),
+                        to_id: target_cid.to_string(),
+                        kind: "resource_ref".into(),
+                        dex: entry.name.clone(),
+                        pc: r.event_index,
+                    });
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Queries cross-references: uses persistent SQLite cache in ~2ms when ready, OR automatically
     /// uses zero-index parallel direct-DEX scan (<1s, 0 disk) on large unindexed / `--no-cache` APKs.
     pub fn xrefs(&self, query: XRefQuery) -> Result<ResponseEnvelope<XRefResponse>, QueryError> {
-        if self.should_use_direct_dex_fast_path(query.kind.as_deref()) {
+        if self.should_use_direct_dex_fast_path(query.kind.as_deref(), query.to_id.as_deref()) {
             return self.xrefs_fast(query);
         }
         let started = Instant::now();
@@ -277,9 +383,36 @@ impl ApkSession {
             }
         } else if let Some(ref to_sel) = query.to_id {
             // Case 3: Incoming XRefs (`--to <target>`) -> parallel per-DEX ID-table pre-filter + scan
+            // For resource references (`res:0x7f...`, `@xml/provider_paths`, `0x7f...`), also scan
+            // `AndroidManifest.xml` and `res/**/*.xml` binary AXML documents!
+            let res_resolved = self.resolve_resource_target(to_sel);
+            let dex_target = res_resolved
+                .as_ref()
+                .map(|(_, cid)| cid.as_str())
+                .unwrap_or(to_sel.as_str());
+            let from_filter = query.from_id.as_deref();
+
+            if let Some((rid, ref cid)) = res_resolved
+                && kind_filter.is_none_or(|k| k.eq_ignore_ascii_case("resource_ref"))
+            {
+                if !resolved_targets.contains(cid) {
+                    resolved_targets.push(cid.clone());
+                }
+                for xr in self.scan_xml_resource_refs(rid, cid, limit) {
+                    if let Some(ff) = from_filter
+                        && !xr.from_id.contains(ff)
+                    {
+                        continue;
+                    }
+                    items.push(xr);
+                    if items.len() >= limit {
+                        break;
+                    }
+                }
+            }
+
             let fast = self.ensure_fast_dex_index();
             let dex_members: Vec<&str> = fast.dex_files.iter().map(|d| d.member.as_str()).collect();
-            let from_filter = query.from_id.as_deref();
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(crate::effective_code_search_jobs())
                 .build()
@@ -290,7 +423,7 @@ impl ApkSession {
                     .filter_map(|&member| {
                         let (bytes, _) = self.get_dex_bytes(member).ok()?;
                         let dex = DexFile::parse(&bytes).ok()?;
-                        let hit = dex.scan_direct_xrefs_to(to_sel, kind_filter, limit);
+                        let hit = dex.scan_direct_xrefs_to(dex_target, kind_filter, limit);
                         Some((member, hit))
                     })
                     .collect::<Vec<_>>()
@@ -311,6 +444,9 @@ impl ApkSession {
                     }
                 }
                 for xr in hit.items {
+                    if items.len() >= limit {
+                        break;
+                    }
                     if let Some(ff) = from_filter
                         && !xr.from_method_id.contains(ff)
                     {
@@ -323,9 +459,6 @@ impl ApkSession {
                         dex: member.to_string(),
                         pc: xr.pc,
                     });
-                    if items.len() >= limit {
-                        break;
-                    }
                 }
             }
             items.truncate(limit);
@@ -369,7 +502,7 @@ impl ApkSession {
                 "invalid callgraph direction '{direction}' (expected callees|callers|both)"
             )));
         }
-        if self.should_use_direct_dex_fast_path(Some("call")) {
+        if self.should_use_direct_dex_fast_path(Some("call"), None) {
             return self.callgraph_fast(root_method_id, max_depth, direction);
         }
         let started = Instant::now();
@@ -930,7 +1063,7 @@ impl ApkSession {
         .any(|ext| q_lower.contains(ext));
 
         if (explicit_java_ext || (ranked.len() < limit && !non_java_ext))
-            && !self.archive.dex_entries().is_empty()
+            && !self.archive.all_dex_entries().is_empty()
         {
             let fast = self.ensure_fast_dex_index();
             let mut java_added = 0usize;
@@ -1045,6 +1178,7 @@ impl ApkSession {
                 xml_and_text_entries.push(entry);
             }
         }
+        dex_entries.extend(self.archive.plugin_dex_entries());
 
         // Order `xml_and_text_entries` so assets/configs/res/xml scan BEFORE huge drawable XMLs
         xml_and_text_entries.sort_by_key(|e| {
@@ -1267,7 +1401,7 @@ impl ApkSession {
                             timed_out.store(true, Ordering::Relaxed);
                             return None;
                         }
-                        let (raw, _) = self.archive.read_entry(entry, self.read_limits).ok()?;
+                        let (raw, _) = self.get_dex_bytes(&entry.name).ok()?;
                         if !matcher.fast_slice_may_match(&raw) {
                             return None;
                         }

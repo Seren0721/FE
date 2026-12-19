@@ -11,28 +11,31 @@ pub(crate) enum OutputFormat {
 
 const AFTER_HELP: &str = "\
 快捷示例 (加 -t 输出人类可读文本，缺省输出结构化 JSON 供 AI/脚本解析，也可设 FE_FORMAT=text):
-  fe -t i app.apk                                查看 APK / AAB / XAPK / DEX / 多 DEX 目录总览
+  fe -t i app.apk                                查看 APK / AAB / XAPK / DEX / 插件 JAR / 多 DEX 目录总览
   fe -t size app.apk                             APK 体积占比、ABI 分布与 65K 水位
   fe -t dd app.apk                               DEX 头结构与 Adler32/SHA-1 完整性校验
   fe -t sign app.apk                             v1/v2/v3 签名与 RSA/ECDSA 公钥真验签
   fe -t man app.apk -x                           还原明文 AndroidManifest.xml
-  fe -t dec app.apk com.foo.Main                 反编译类为 Java 伪代码 (含 Micro-VM 密文内联注释)
+  fe -t cls app.apk -f Main                      按类名关键字快速筛选 (-f 为 -q/--query 同义别名)
+  fe -t dec app.apk com.foo.A com.foo.B#run      单类或批量反编译 Java 伪代码 (兼容 .apk 与插件 .jar)
   fe -t dis app.apk com.foo.Main#run -x          反汇编 Smali 并显示 16 位原始字节码
+  fe -t xref app.apk --to @xml/provider_paths    资源/方法交叉引用 (覆盖 DEX + 插件 DEX + Manifest + res XML)
   fe -t native app.apk -m libdemo.so --export-ida out.py  Native 加密常量/动态 JNI 导出 IDA/Ghidra 脚本
   fe -t str app.apk --decrypt                    沙箱 Dalvik Micro-VM 静态求解混淆字符串密文
   fe -t s app.apk 'file_paths' -f                瞬时搜索 APK 内所有文件名与路径 (-s files)
-  fe -t s app.apk 'secret_key' -a                跨所有文件内容搜索字符串 (含二进制 XML/assets/.so/DEX)
-  fe -t audit app.apk -s high -r                 深度审计 (SAST + 跨方法污点流 + 攻击面 + 可达性)
+  fe -t s app.apk 'secret_key' -a                跨所有文件内容搜索 (XML/assets/.so/DEX/插件 DEX)
+  fe -t audit app.apk -s high -r                 深度审计 (SAST + 污点流 + 跨组件攻击链 + 插件穿透)
   fe -t audit app.apk --rules ./my-rules.yaml    加载自定义 JSON/YAML 声明式审计规则 (--init-rules 生成模板)
   fe -t rules ls / import / export               查看、导入或导出自定义 SAST 规则集 (.yaml / .json)
   fe -t trace app.apk com.foo.Bar#sign --stack   生成精确重载的只读观测型 Frida 日志脚本
   fe -t adb devices                              标准 ADB 助手 (devices / install / launch 调试验证)
-  fe -t export app.apk -o ./out -g               导出 Java 源码 + 资源 + Gradle 工程
+  fe -t export app.apk -o ./out -g               导出 Java 源码 (含插件 DEX) + 资源 + Gradle 工程
   fe -t repack app.apk -O ./patch -o new.apk -s  重打包 (自动编 XML/ARSC/Smali + zipalign + 签名)
   fe -t resign app.apk -o s.apk --ks app.jks --ks-pass 123456  使用 JKS/PKCS12 (RSA/EC) 重签名
-  fe -t cache ls / fe -t recent                  管理本地缓存索引 (14 天自动清理) 与最近打开项目
+  fe -t cache ls / fe -t cache prune             管理本地缓存索引 (14 天自动清理) 与最近打开项目
   fe -t decode 'SGVsbG8='                        离线多格式智能解码 (支持 stdin 传入 '-')
-  fe completions zsh > ~/.zfunc/_fe              生成补全脚本 (支持 zsh / bash / fish / powershell)";
+  fe completions zsh > ~/.zfunc/_fe              macOS/Linux 补全 (zsh | bash | fish)
+  fe completions powershell | Out-String | Invoke-Expression   Windows PowerShell 补全";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -81,10 +84,10 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
     // ── 1. 概览、容器与二进制检查 ──
-    /// [概览] L0 APK 摘要总览 (包名/版本/SDK/DEX 统计/Native 架构/畸形异常)
+    /// [概览] L0 摘要总览 (包名/版本/SDK/DEX 与内置插件 JAR/Native 架构/畸形异常)
     #[command(visible_alias = "i")]
     Inspect {
-        /// APK / AAB / XAPK / AAR / 单 DEX 文件或脱壳多 DEX 目录路径
+        /// APK / AAB / XAPK / AAR / DEX 插件 JAR / 单 DEX 文件或脱壳多 DEX 目录路径
         apk: PathBuf,
     },
     /// [概览] 解析二进制 AndroidManifest.xml (结构/组件导出/DeepLink/明文 XML)
@@ -216,8 +219,8 @@ pub(crate) enum Commands {
         /// 按指定 DEX 过滤 (如 classes2.dex)
         #[arg(short = 'd', long)]
         dex: Option<String>,
-        /// 按类名关键字过滤
-        #[arg(short = 'q', long)]
+        /// 按类名关键字过滤 (-f/--filter 为同义别名)
+        #[arg(short = 'q', short_alias = 'f', long = "query", alias = "filter")]
         query: Option<String>,
         /// 每页最大条数
         #[arg(short = 'n', long, default_value_t = 100)]
@@ -234,13 +237,14 @@ pub(crate) enum Commands {
         /// 类选择器 (com.foo.Bar 或 class:com.foo.Bar)
         class: String,
     },
-    /// [代码] 反编译类或方法为 Java/Kotlin 伪代码 (替代 jadx，自动合并内部类)
+    /// [代码] 反编译类或方法为 Java/Kotlin 伪代码 (支持多目标批量、内置/独立 DEX-JAR 与内部类合并)
     #[command(visible_alias = "dec")]
     Decompile {
-        /// APK 文件路径
+        /// APK / DEX / DEX 插件 JAR 文件路径
         apk: PathBuf,
-        /// 目标类或方法 (如 com.foo.Bar 或 com.foo.Bar#check)
-        target: String,
+        /// 目标类或方法（可传入多个批量反编译；多目标时返回 decompile_batch，单项失败不中断整批）
+        #[arg(required = true, num_args = 1..)]
+        targets: Vec<String>,
         /// 禁用内联 `@string/...` 资源注释
         #[arg(long = "no-res", alias = "no-inline-res", default_value_t = false)]
         no_inline_res: bool,
@@ -271,11 +275,11 @@ pub(crate) enum Commands {
         #[arg(short = 'x', long = "raw-hex", default_value_t = false)]
         raw_hex: bool,
     },
-    /// [代码] 查询全局交叉引用 XRef (方法调用/字段读写/字符串/资源/JNI；大包未建索引时自动免建库直扫)
+    /// [代码] 查询全局交叉引用 XRef (覆盖宿主/插件 DEX、Manifest 与 res XML；资源或大包未建索引时自动直扫)
     Xref {
-        /// APK 文件路径
+        /// APK / DEX / DEX 插件 JAR 文件路径
         apk: PathBuf,
-        /// 引用目标（支持简写 pkg.Cls#m、SimpleCls#m、res:0x7f... 或完整 canonical ID）
+        /// 引用目标（支持简写 pkg.Cls#m、SimpleCls#m、res:0x7f...、@xml/name 或完整 canonical ID）
         #[arg(long)]
         to: Option<String>,
         /// 引用来源（支持简写或完整 canonical ID）
@@ -383,7 +387,7 @@ pub(crate) enum Commands {
         /// APK 文件路径
         apk: PathBuf,
     },
-    /// [分析] 深度并行静态安全审计 (24+ SAST、跨方法污点流、自定义 JSON/YAML 规则、可达性、攻击面、凭证、端点)
+    /// [分析] 深度并行静态安全审计 (SAST、跨方法污点流、跨组件攻击链、内置插件 DEX、自定义 YAML/JSON 规则)
     Audit {
         /// APK 文件路径 (搭配 --init-rules 时可省略)
         apk: Option<PathBuf>,

@@ -274,7 +274,7 @@ fn run(cli: Cli, format: OutputFormat) -> Result<(), QueryError> {
         }
         Commands::Decompile {
             apk,
-            target,
+            targets,
             no_inline_res,
             no_annotations,
             no_inline_inner,
@@ -282,19 +282,92 @@ fn run(cli: Cli, format: OutputFormat) -> Result<(), QueryError> {
             fold_coroutines,
         } => {
             let session = open(&apk)?;
-            let env = session.decompile(
-                &target,
-                DecompileOptions {
-                    inline_res: !no_inline_res,
-                    apply_annotations: !no_annotations,
-                    use_cache: !cli.no_cache,
-                    inline_inner_classes: !no_inline_inner,
-                    strip_boilerplate: !raw_boilerplate,
-                    fold_coroutines,
-                    ..Default::default()
-                },
-            )?;
-            emit(&env, format, &budget, format_decompile_text)
+            let opts = DecompileOptions {
+                inline_res: !no_inline_res,
+                apply_annotations: !no_annotations,
+                use_cache: !cli.no_cache,
+                inline_inner_classes: !no_inline_inner,
+                strip_boilerplate: !raw_boilerplate,
+                fold_coroutines,
+                ..Default::default()
+            };
+            if targets.len() == 1 {
+                let env = session.decompile(&targets[0], opts)?;
+                emit(&env, format, &budget, format_decompile_text)
+            } else {
+                #[derive(serde::Serialize)]
+                struct BatchDecompileItem {
+                    target: String,
+                    ok: bool,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    source: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    dex: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    error: Option<String>,
+                }
+                #[derive(serde::Serialize)]
+                struct BatchDecompileReport {
+                    count: usize,
+                    succeeded: usize,
+                    failed: usize,
+                    items: Vec<BatchDecompileItem>,
+                }
+                let started = std::time::Instant::now();
+                let mut items = Vec::with_capacity(targets.len());
+                let mut succeeded = 0usize;
+                let mut failed = 0usize;
+                for target in targets {
+                    match session.decompile(&target, opts.clone()) {
+                        Ok(env) => {
+                            succeeded += 1;
+                            items.push(BatchDecompileItem {
+                                target,
+                                ok: true,
+                                source: Some(env.data.result.source_code),
+                                dex: Some(env.data.dex),
+                                error: None,
+                            });
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            items.push(BatchDecompileItem {
+                                target,
+                                ok: false,
+                                source: None,
+                                dex: None,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
+                }
+                let batch_env = query_engine::ResponseEnvelope::standalone(
+                    "decompile_batch",
+                    session.sha256(),
+                    BatchDecompileReport {
+                        count: items.len(),
+                        succeeded,
+                        failed,
+                        items,
+                    },
+                    started.elapsed().as_millis() as u64,
+                );
+                emit(&batch_env, format, &budget, |e| {
+                    let mut out = String::new();
+                    for item in &e.data.items {
+                        out.push_str(&format!("\n// ===== {} =====\n", item.target));
+                        if let Some(ref src) = item.source {
+                            out.push_str(src);
+                            if !src.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        } else if let Some(ref err) = item.error {
+                            out.push_str(&format!("// ERROR: {err}\n"));
+                        }
+                    }
+                    out
+                })
+            }
         }
         Commands::Disasm {
             apk,
@@ -383,6 +456,13 @@ fn run(cli: Cli, format: OutputFormat) -> Result<(), QueryError> {
         Commands::BuildIndex { apk, full } => {
             let session = open(&apk)?;
             let env = session.build_index_with_mode(full)?;
+            if env.data.index_bytes >= 100 * 1024 * 1024 {
+                eprintln!(
+                    "提示: 当前工作区索引体积 {:.1} MB ({} 模式)，如需释放空间可运行 `fe cache prune` 或使用 `--no-cache`。",
+                    env.data.index_bytes as f64 / (1024.0 * 1024.0),
+                    env.data.index_mode
+                );
+            }
             emit(&env, format, &budget, format_build_index_text)
         }
         Commands::Annotate {

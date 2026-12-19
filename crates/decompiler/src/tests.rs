@@ -439,8 +439,8 @@ return-object v0
         dec_hdr.source_code
     );
     assert!(
-        dec_hdr.source_code.contains("Map map = webResourceRequest.getRequestHeaders();"),
-        "expected `Map map = webResourceRequest.getRequestHeaders();` in:\n{}",
+        dec_hdr.source_code.contains("Map requestHeaders = webResourceRequest.getRequestHeaders();"),
+        "expected `Map requestHeaders = webResourceRequest.getRequestHeaders();` in:\n{}",
         dec_hdr.source_code
     );
 
@@ -1265,7 +1265,7 @@ return-object v0
         |_| None,
     );
     let src = &dec_main.source_code;
-    assert_eq!(dec_main.engine_version, "fe-decompiler-1.3");
+    assert_eq!(dec_main.engine_version, "fe-decompiler-1.4");
     // #1: typed params in concrete method
     assert!(
         src.contains("handleAction(String str, IJsBridgeContextV2 iJsBridgeContextV2)"),
@@ -1488,14 +1488,14 @@ throw v2
         |_| None,
     );
     let src = &dec.source_code;
-    assert_eq!(dec.engine_version, "fe-decompiler-1.3");
+    assert_eq!(dec.engine_version, "fe-decompiler-1.4");
 
-    // 1. D8/R8 split self-protected synchronized block cleanly recovered
+    // 1. D8/R8 split self-protected synchronized block cleanly recovered (with semantic `lock` var name!)
     assert!(
-        src.contains("synchronized (obj) {")
+        src.contains("synchronized (lock) {")
             && !src.contains("// synchronized enter")
             && !src.contains("// synchronized exit"),
-        "split D8 monitor-exit handler must recover clean `synchronized (obj)`:\n{src}"
+        "split D8 monitor-exit handler must recover clean `synchronized (lock)`:\n{src}"
     );
     // 2. Inlined `Iterator` for-each recovered without dead `Iterator` line
     assert!(
@@ -1657,5 +1657,51 @@ fn micro_vm_annotates_decrypted_strings_inline_during_decompilation() {
     assert!(
         src.contains("/* => \"https://hidden-api.internal/v2\" */"),
         "decompiler must annotate Micro-VM decrypted strings inline:\n{src}"
+    );
+}
+
+#[test]
+fn decompiler_1_4_semantic_local_names_and_array_init_folding() {
+    let smali = r#"
+.class public Lcom/demo/Readability;
+.super Ljava/lang/Object;
+
+.method public static read(Landroid/net/Uri;)Ljava/lang/Object;
+    .registers 5
+
+    const-string v0, "target_url"
+    invoke-virtual {p0, v0}, Landroid/net/Uri;->getQueryParameter(Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v1
+
+    const/4 v2, 0x2
+    new-array v3, v2, [Ljava/lang/Object;
+    const/4 v2, 0x0
+    aput-object v1, v3, v2
+    const/4 v2, 0x1
+    aput-object v1, v3, v2
+
+    return-object v3
+.end method
+"#;
+    let assembled = dex_core::assemble_smali_to_dex(&[smali]).expect("assemble");
+    let dex = DexFile::parse(&assembled.dex_bytes).expect("parse");
+    let idx = dex.find_class_def("com.demo.Readability").unwrap().unwrap();
+    let dec = decompile_class(
+        &dex,
+        &dex.class_outline(idx).unwrap(),
+        None,
+        DecompileBudget::default(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        |_| None,
+    );
+    let src = &dec.source_code;
+    assert!(
+        src.contains("targetUrl"),
+        "expected semantic local name `targetUrl` from getQueryParameter(\"target_url\"):\n{src}"
+    );
+    assert!(
+        src.contains("new Object[]{targetUrl, targetUrl}"),
+        "expected folded array initializer `new Object[]{{targetUrl, targetUrl}}`:\n{src}"
     );
 }

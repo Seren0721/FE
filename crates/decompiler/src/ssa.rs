@@ -2104,6 +2104,20 @@ fn coalesce_and_rewrite(
     let mut root_names: HashMap<usize, String> = HashMap::new();
     let mut var_types: HashMap<String, String> = HashMap::new();
 
+    // Index each SSA variable's defining expression so local naming prefers readable semantic
+    // identifiers (e.g. `getQueryParameter("url")` -> `url`, `getCanonicalPath()` -> `canonicalPath`)
+    // instead of numbered type buckets (`str7`, `str14`, `objArr9`).
+    let mut def_exprs: HashMap<usize, ExprId> = HashMap::new();
+    for blk in blocks.iter() {
+        for st in &blk.stmts {
+            if let Stmt::Assign { dst_name, val, .. } = st
+                && let Some(sid) = parse_ssa_id(dst_name)
+            {
+                def_exprs.entry(sid).or_insert(*val);
+            }
+        }
+    }
+
     for (root, members) in &groups {
         // 1. Entry parameter group keeps its exact parameter name (`this`, Kotlin/debug/type-inferred param name)
         if let Some(param_member) = members.iter().copied().find(|&m| vars[m].is_param_entry) {
@@ -2130,12 +2144,19 @@ fn coalesce_and_rewrite(
 
         // JADX-style semantic local naming:
         // 1) DEX `debug_info` local name when available
-        // 2) Type-inferred camelCase identifier (`jSONObject`, `intent`, `view`, `str`, `i`, `z`, ...)
-        // 3) Fallback `v{reg}` only when type is genuinely unknown (`var`).
+        // 2) Semantic name inferred from defining call/field (when distinct & informative)
+        // 3) Type-inferred camelCase identifier (`jSONObject`, `intent`, `view`, `str`, `i`, `z`, ...)
+        // 4) Fallback `v{reg}` only when type is genuinely unknown (`var`).
         let chosen = if let Some(dbg) = debug_locals.get(&reg)
             && !is_param_reg_split
         {
             alloc_unique_name(dbg, &mut used_names)
+        } else if let Some(sem) = members
+            .iter()
+            .filter_map(|m| def_exprs.get(m).copied())
+            .find_map(|eid| infer_semantic_local_name(arena, eid, &def_exprs))
+        {
+            alloc_unique_name(&sem, &mut used_names)
         } else {
             let base = suggested_var_base(&ty);
             if base != "v" {
@@ -2205,5 +2226,191 @@ fn alloc_unique_name(base: &str, used: &mut HashSet<String>) -> String {
             return cand;
         }
         idx += 1;
+    }
+}
+
+fn sanitize_camel_ident(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        let mut chars = p.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        if i == 0 {
+            out.push(first.to_ascii_lowercase());
+        } else {
+            out.push(first.to_ascii_uppercase());
+        }
+        out.push_str(chars.as_str());
+    }
+    if out.len() < 2
+        || out.len() > 28
+        || !out.as_bytes()[0].is_ascii_alphabetic()
+        || matches!(
+            out.as_str(),
+            "abstract"
+                | "assert"
+                | "boolean"
+                | "break"
+                | "byte"
+                | "case"
+                | "catch"
+                | "char"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "do"
+                | "double"
+                | "else"
+                | "enum"
+                | "extends"
+                | "final"
+                | "finally"
+                | "float"
+                | "for"
+                | "goto"
+                | "if"
+                | "implements"
+                | "import"
+                | "instanceof"
+                | "int"
+                | "interface"
+                | "long"
+                | "native"
+                | "new"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "return"
+                | "short"
+                | "static"
+                | "strictfp"
+                | "super"
+                | "switch"
+                | "synchronized"
+                | "this"
+                | "throw"
+                | "throws"
+                | "transient"
+                | "try"
+                | "void"
+                | "volatile"
+                | "while"
+                | "true"
+                | "false"
+                | "null"
+                | "var"
+        )
+    {
+        return None;
+    }
+    Some(out)
+}
+
+fn infer_semantic_local_name(
+    arena: &IrArena,
+    eid: ExprId,
+    def_exprs: &HashMap<usize, ExprId>,
+) -> Option<String> {
+    match arena.get(eid) {
+        Expr::Call {
+            name,
+            args,
+            is_ctor,
+            ..
+        } if !*is_ctor => {
+            // Parameterized key lookups (e.g. `getQueryParameter("redirect_url")` -> `redirectUrl`),
+            // resolving one SSA def hop when `const-string` has not been inlined yet.
+            if matches!(
+                name.as_str(),
+                "getQueryParameter"
+                    | "getStringExtra"
+                    | "getIntExtra"
+                    | "getBooleanExtra"
+                    | "getString"
+                    | "optString"
+                    | "getHeader"
+                    | "getParameter"
+                    | "getProperty"
+                    | "getAttribute"
+            ) && let Some(&arg0) = args.first()
+            {
+                let lit_expr = match arena.get(arg0) {
+                    Expr::StrLit(s) => Some(s.as_str()),
+                    Expr::Reg { name: rname } => parse_ssa_id(rname)
+                        .and_then(|sid| def_exprs.get(&sid).copied())
+                        .and_then(|de| match arena.get(de) {
+                            Expr::StrLit(s) => Some(s.as_str()),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let Some(s) = lit_expr
+                    && let Some(ident) = sanitize_camel_ident(s)
+                {
+                    return Some(ident);
+                }
+            }
+
+            if matches!(
+                name.as_str(),
+                "getClass"
+                    | "getValue"
+                    | "getObject"
+                    | "getInstance"
+                    | "getDefault"
+                    | "getName"
+                    | "getText"
+                    | "getString"
+            ) {
+                return None;
+            }
+            for prefix in [
+                "get", "find", "parse", "load", "read", "open", "create", "build", "opt", "decode",
+                "encode",
+            ] {
+                if let Some(rest) = name.strip_prefix(prefix)
+                    && let Some(first) = rest.chars().next()
+                    && first.is_ascii_uppercase()
+                    && rest.len() >= 3
+                    && rest.len() <= 28
+                    && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    // Special concise shortenings for verbose Android getters
+                    let compact = rest
+                        .replace("Directory", "Dir")
+                        .replace("Parameter", "Param");
+                    return sanitize_camel_ident(&compact);
+                }
+            }
+            None
+        }
+        Expr::FieldGet { name, .. }
+            if name.len() >= 3
+                && name.len() <= 24
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !name.starts_with("val$")
+                && !name.starts_with("this$") =>
+        {
+            sanitize_camel_ident(name)
+        }
+        _ => None,
     }
 }

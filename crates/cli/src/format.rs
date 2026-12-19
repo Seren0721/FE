@@ -64,6 +64,13 @@ pub(crate) fn format_inspect_text(env: &ResponseEnvelope<InspectSummary>) -> Str
         d.dex_files.len(),
         d.total_class_count
     ));
+    if d.plugin_dex_count > 0 || !d.embedded_plugins.is_empty() {
+        out.push_str(&format!(
+            "内置插件容器: {} 个 (已挂载 {} 个插件 DEX)\n",
+            d.embedded_plugins.len(),
+            d.plugin_dex_count
+        ));
+    }
     for dex in &d.dex_files {
         out.push_str(&format!(
             "  - {} (dex {}, {} classes, {} methods)\n",
@@ -877,6 +884,31 @@ pub(crate) fn format_audit_text_filtered(
             "自定义 SAST 规则: 已加载 {} 条 | 命中 {} 条\n",
             d.custom_rules_loaded, d.custom_findings_count
         ));
+    }
+    if d.attack_chain_count > 0 {
+        out.push_str(&format!(
+            "跨组件攻击链 (Attack Chains): {} 条\n",
+            d.attack_chain_count
+        ));
+    }
+    if !summary_only && !d.attack_chains.is_empty() {
+        out.push_str(&format!(
+            "\n--- 跨组件攻击链 ({} 条) ---\n",
+            d.attack_chains.len()
+        ));
+        for ch in &d.attack_chains {
+            out.push_str(&format!(
+                "  [{}|置信度:{}|{}] {}\n    {}\n",
+                ch.severity.to_uppercase(),
+                ch.confidence,
+                ch.cwe,
+                ch.title,
+                ch.summary
+            ));
+            for st in &ch.stages {
+                out.push_str(&format!("      · [{}] {} — {}\n", st.role, st.target, st.detail));
+            }
+        }
     }
     if d.taint_flow_count > 0 {
         let unsanitized = d.taint_flows.iter().filter(|t| !t.sanitized).count();

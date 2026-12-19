@@ -3733,3 +3733,124 @@ fn multi_dex_directory_loading_and_frida_trace_script_generation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn penetrates_embedded_plugin_dex_resolves_resource_xref_and_correlates_chains() {
+    // 1. Build a synthetic plugin DEX with a unique class & method inside `assets/plugins/mod_a.jar`
+    let plugin_smali = r#"
+.class public Lcom/example/plugin/PluginBridge;
+.super Ljava/lang/Object;
+
+.method public static openShared(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;
+    .registers 4
+    invoke-static {p0, p1, p2}, Landroidx/core/content/FileProvider;->getUriForFile(Landroid/content/Context;Ljava/lang/String;Ljava/io/File;)Landroid/net/Uri;
+    move-result-object v0
+    return-object v0
+.end method
+"#;
+    let plugin_dex = dex_core::assemble_smali_to_dex(&[plugin_smali])
+        .expect("assemble plugin dex")
+        .dex_bytes;
+    let mut plugin_jar = fe_fixtures::SyntheticApkBuilder::new();
+    plugin_jar.add_stored("classes.dex", &plugin_dex);
+
+    // 2. Host APK with primary DEX, embedded plugin jar, FileProvider `<root-path>`, and bytecode resource ref
+    let mut apk = fe_fixtures::SyntheticApkBuilder::new();
+    apk.add_stored(
+        "AndroidManifest.xml",
+        &fe_fixtures::sample_manifest_axml(false),
+    );
+    apk.add_deflated("resources.arsc", &fe_fixtures::sample_modern_arsc(false));
+    let provider_paths_xml = axml_arsc::compile_xml_to_axml(
+        r#"<paths xmlns:android="http://schemas.android.com/apk/res/android"><root-path name="all" path="."/></paths>"#,
+        None,
+    )
+    .expect("compile provider_paths xml");
+    apk.add_deflated("res/xml/provider_paths.xml", &provider_paths_xml);
+    apk.add_stored("classes.dex", &fe_fixtures::sample_bytecode_dex());
+    apk.add_deflated("assets/plugins/mod_a.jar", &plugin_jar.build());
+
+    let dir = std::env::temp_dir().join(format!(
+        "fe-plugin-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let session = ApkSession::from_bytes(apk.build())
+        .expect("open synthetic apk")
+        .with_cache_dir(dir.clone());
+
+    // Inspect reports embedded plugin DEXs
+    let inspect = session.inspect();
+    assert_eq!(inspect.data.plugin_dex_count, 1);
+    assert_eq!(inspect.data.embedded_plugins.len(), 1);
+    assert_eq!(inspect.data.embedded_plugins[0].path, "assets/plugins/mod_a.jar");
+
+    // Classes, decompile, and xref all penetrate into `assets/plugins/mod_a.jar!classes.dex`
+    let cls = session
+        .classes(ClassesQuery {
+            query: Some("PluginBridge".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("classes query");
+    assert_eq!(cls.data.items.len(), 1);
+    assert_eq!(cls.data.items[0].dex, "assets/plugins/mod_a.jar!classes.dex");
+
+    let dec = session
+        .decompile("com.example.plugin.PluginBridge", DecompileOptions::default())
+        .expect("decompile plugin class");
+    assert!(dec.data.result.source_code.contains("getUriForFile"));
+
+    let xr_plugin = session
+        .xrefs(XRefQuery {
+            to_id: Some("FileProvider#getUriForFile".into()),
+            from_id: None,
+            kind: Some("call".into()),
+            limit: 20,
+        })
+        .expect("xref into plugin");
+    assert!(
+        xr_plugin
+            .data
+            .items
+            .iter()
+            .any(|x| x.dex == "assets/plugins/mod_a.jar!classes.dex"),
+        "expected plugin xref hit, got {:?}",
+        xr_plugin.data.items
+    );
+
+    // Lean index still answers `xref --to res:0x7f010000` (without explicit `-k resource_ref`)
+    let _ = session.build_index_with_mode(false).expect("build lean index");
+    let xr_res = session
+        .xrefs(XRefQuery {
+            to_id: Some("res:0x7f010000".into()),
+            from_id: None,
+            kind: None,
+            limit: 20,
+        })
+        .expect("resource xref on lean index");
+    assert!(
+        !xr_res.data.items.is_empty(),
+        "expected resource_ref hits even with lean index and no -k flag"
+    );
+
+    // Audit correlates broad FileProvider `<root-path>` + `getUriForFile` + embedded plugin
+    let audit = session.run_security_audit();
+    assert!(
+        audit
+            .data
+            .attack_chains
+            .iter()
+            .any(|c| c.id == "chain-fileprovider-uri-escalation"),
+        "expected FileProvider escalation chain, got {:?}",
+        audit.data.attack_chains
+    );
+
+    // Verify `axml_arsc::find_axml_resource_refs` works cleanly on binary Manifest AXML
+    let manifest_bytes = fe_fixtures::sample_manifest_axml(false);
+    let _ = axml_arsc::find_axml_resource_refs(&manifest_bytes, 0x7f01_0000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

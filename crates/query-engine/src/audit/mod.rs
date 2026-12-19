@@ -14,11 +14,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 mod assets;
+mod chains;
 pub mod custom_rules;
 mod detectors;
 mod rules;
 pub mod taint;
 
+pub use chains::{AttackChainFinding, AttackChainStage};
 pub use custom_rules::{
     AuditOptions, CustomAuditRule, CustomRuleEntry, CustomRulesListReport, ExportRulesReport,
     ImportRulesReport, RuleFileSummary, default_custom_rules_dir, delete_custom_rule_file,
@@ -132,9 +134,13 @@ pub struct SecurityAuditReport {
     pub custom_findings_count: usize,
     #[serde(default)]
     pub taint_flow_count: usize,
+    #[serde(default)]
+    pub attack_chain_count: usize,
     pub unique_domains: Vec<String>,
     #[serde(default)]
     pub findings_by_rule: Vec<RuleFindingGroup>,
+    #[serde(default)]
+    pub attack_chains: Vec<AttackChainFinding>,
     #[serde(default)]
     pub taint_flows: Vec<TaintFlowFinding>,
     pub secrets: Vec<SecretFinding>,
@@ -234,8 +240,8 @@ impl ApkSession {
             audit_manifest_and_xml_configs(self, m, &mut raw_code, &mut attack_surface);
         }
 
-        // 2. Parallel Rayon scan across all DEX files (zero re-inflation via session DEX cache)
-        let dex_entries = self.archive.dex_entries();
+        // 2. Parallel Rayon scan across all DEX files (root + embedded plugin DEXs)
+        let dex_entries = self.archive.all_dex_entries();
         let dex_chunks: Vec<DexAuditChunk> = dex_entries
             .par_iter()
             .map(|entry| audit_single_dex(self, &entry.name, target_sdk, &exported_set))
@@ -951,6 +957,14 @@ impl ApkSession {
 
         let unique_domains: Vec<String> = domains.into_iter().take(200).collect();
 
+        let attack_chains = chains::correlate_attack_chains(
+            self,
+            &code_findings,
+            &taint_flows,
+            &attack_surface,
+        );
+        let attack_chain_count = attack_chains.len();
+
         ResponseEnvelope {
             schema_version: SCHEMA_VERSION,
             command: "audit".into(),
@@ -972,8 +986,10 @@ impl ApkSession {
                 custom_rules_loaded,
                 custom_findings_count,
                 taint_flow_count,
+                attack_chain_count,
                 unique_domains,
                 findings_by_rule,
+                attack_chains,
                 taint_flows,
                 secrets,
                 endpoints,

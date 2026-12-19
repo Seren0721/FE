@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-pub const INDEX_SCHEMA_VERSION: &str = "4";
+pub const INDEX_SCHEMA_VERSION: &str = "5";
 pub const DEFAULT_CACHE_TTL_DAYS: u64 = 14;
 pub const DEFAULT_CACHE_MAX_MB: u64 = 2048;
 

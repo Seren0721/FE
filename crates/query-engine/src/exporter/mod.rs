@@ -543,8 +543,41 @@ pub(super) fn sanitize_filename_segment(seg: &str) -> String {
         .collect();
     if s.is_empty() || s == "." || s == ".." {
         s = "_unnamed".into();
+    } else if is_windows_reserved_stem(&s) {
+        s.insert(0, '_');
     }
     s
+}
+
+/// Guards Windows NTFS reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
+/// `LPT1`..`LPT9`) that R8/ProGuard obfuscation can emit as package or class names.
+fn is_windows_reserved_stem(s: &str) -> bool {
+    let upper = s.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Defends against Zip-Slip path traversal (`../`, absolute paths, NUL bytes).
@@ -569,5 +602,25 @@ pub(super) fn sanitize_zip_rel_path(name: &str) -> Option<PathBuf> {
         None
     } else {
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{safe_class_rel_path, sanitize_filename_segment};
+
+    #[test]
+    fn sanitizes_windows_reserved_device_names_and_plugin_paths() {
+        assert_eq!(sanitize_filename_segment("con"), "_con");
+        assert_eq!(sanitize_filename_segment("AUX"), "_AUX");
+        assert_eq!(sanitize_filename_segment("com1"), "_com1");
+        assert_eq!(sanitize_filename_segment("Lpt9"), "_Lpt9");
+        assert_eq!(sanitize_filename_segment("normal"), "normal");
+        assert_eq!(
+            sanitize_filename_segment("assets/plugins/mod.jar!classes"),
+            "assets_plugins_mod_jar_classes"
+        );
+        let rel = safe_class_rel_path("a.con.aux", "java").expect("safe rel path");
+        assert_eq!(rel, std::path::PathBuf::from("a").join("_con").join("_aux.java"));
     }
 }
