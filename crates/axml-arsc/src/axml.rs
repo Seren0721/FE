@@ -254,6 +254,11 @@ pub fn decode_axml(raw: &[u8]) -> Result<AxmlDocument, AxmlError> {
                     &mut pool,
                     &mut anomalies,
                 )?;
+                // AXML string pools may store XML-escaped entities; decode them once here so
+                // render_xml does not double-escape `&quot;` into `&amp;quot;`.
+                for s in &mut pool {
+                    *s = unescape_xml_entities(s);
+                }
             }
             RES_XML_RESOURCE_MAP_TYPE => {
                 let count = (chunk_size - chunk_header) / 4;
@@ -717,7 +722,7 @@ where
             }
             AxmlEvent::Cdata { text } => {
                 indent(&mut out, depth);
-                escape_xml(&mut out, text);
+                escape_xml_text(&mut out, text);
                 out.push('\n');
             }
         }
@@ -895,6 +900,50 @@ fn escape_xml(out: &mut String, s: &str) {
             c => out.push(c),
         }
     }
+}
+
+fn escape_xml_text(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Single-pass XML entity decoder for AXML string pool entries; avoids chained
+/// replacement so `&amp;quot;` decodes to literal `&quot;` rather than `"`.
+fn unescape_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = if let Some(after) = rest.strip_prefix("&amp;") {
+            Some(('&', after))
+        } else if let Some(after) = rest.strip_prefix("&lt;") {
+            Some(('<', after))
+        } else if let Some(after) = rest.strip_prefix("&gt;") {
+            Some(('>', after))
+        } else if let Some(after) = rest.strip_prefix("&quot;") {
+            Some(('"', after))
+        } else {
+            rest.strip_prefix("&apos;").map(|after| ('\'', after))
+        };
+        if let Some((ch, tail)) = decoded {
+            out.push(ch);
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn pool_get(pool: &[String], idx: u32) -> Option<String> {

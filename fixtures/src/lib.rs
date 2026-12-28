@@ -265,6 +265,9 @@ enum XmlOp {
     EndElem {
         name: String,
     },
+    Cdata {
+        text: String,
+    },
     UnknownChunk {
         chunk_type: u16,
         payload: Vec<u8>,
@@ -324,6 +327,11 @@ impl SyntheticAxmlBuilder {
         self
     }
 
+    pub fn cdata(&mut self, text: impl Into<String>) -> &mut Self {
+        self.ops.push(XmlOp::Cdata { text: text.into() });
+        self
+    }
+
     pub fn build(&self) -> Vec<u8> {
         // Reserve string pool indices 0..res_ids.len() for attributes carrying Resource IDs.
         let mut pool: Vec<String> = Vec::new();
@@ -373,6 +381,19 @@ impl SyntheticAxmlBuilder {
 
         for op in &self.ops {
             match op {
+                XmlOp::Cdata { text } => {
+                    let data_idx = intern(text);
+                    body.extend_from_slice(&0x0104u16.to_le_bytes());
+                    body.extend_from_slice(&16u16.to_le_bytes());
+                    body.extend_from_slice(&28u32.to_le_bytes());
+                    body.extend_from_slice(&1u32.to_le_bytes());
+                    body.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+                    body.extend_from_slice(&data_idx.to_le_bytes());
+                    body.extend_from_slice(&8u16.to_le_bytes()); // Res_value.size
+                    body.push(0);
+                    body.push(0x03); // TYPE_STRING
+                    body.extend_from_slice(&data_idx.to_le_bytes());
+                }
                 XmlOp::UnknownChunk {
                     chunk_type,
                     payload,

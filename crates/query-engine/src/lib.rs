@@ -708,7 +708,7 @@ impl ApkSession {
             ManifestView::Xml => {
                 let arsc = self.get_cached_arsc();
                 let xml = render_xml_with_resolver(&doc, |id| {
-                    arsc.table.as_deref().and_then(|t| t.resolve_xml_ref(id))
+                    arsc.table.as_deref().and_then(|t| t.resolve_xml_value(id))
                 });
                 ManifestData::Xml { xml }
             }
