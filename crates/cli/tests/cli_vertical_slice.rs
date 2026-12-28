@@ -1188,3 +1188,85 @@ fn classes_short_filter_flag_and_batch_decompile_work() {
 
     let _ = fs::remove_file(apk);
 }
+
+#[test]
+fn cli_manifest_xml_resolves_resource_refs_and_unescapes_entities() {
+    use fe_fixtures::{AxmlAttrSpec, AxmlVal, SyntheticApkBuilder, SyntheticAxmlBuilder};
+
+    // Binary AXML + resources.arsc: `android:versionName` is a typed reference to
+    // `string/app_name` (0x7f010000 -> "FE Demo"), and escaped XML entities appear
+    // both in an attribute value and in a CDATA text node.
+    let mut axml = SyntheticAxmlBuilder::new();
+    axml.start(
+        "manifest",
+        vec![
+            AxmlAttrSpec {
+                android_ns: false,
+                name: "package".into(),
+                res_id: None,
+                value: AxmlVal::Str("system.operating.dominance.proj".into()),
+            },
+            AxmlAttrSpec {
+                android_ns: true,
+                name: "versionCode".into(),
+                res_id: Some(0x0101_021b),
+                value: AxmlVal::IntDec(1),
+            },
+            AxmlAttrSpec {
+                android_ns: true,
+                name: "versionName".into(),
+                res_id: Some(0x0101_021c),
+                value: AxmlVal::Ref(0x7f01_0000),
+            },
+            AxmlAttrSpec {
+                android_ns: false,
+                name: "escapedAttr".into(),
+                res_id: None,
+                value: AxmlVal::Str("&quot;1.0&quot; &amp; &lt;tag&gt; &apos;x&apos;".into()),
+            },
+        ],
+    )
+    .cdata("android:versionCode=&quot;1&quot; android:versionName=&quot;1.0&quot; &gt;")
+    .end("manifest");
+
+    let apk_bytes = SyntheticApkBuilder::new()
+        .add_stored("AndroidManifest.xml", &axml.build())
+        .add_stored("resources.arsc", &fe_fixtures::sample_modern_arsc(false))
+        .build();
+    let apk = write_temp_apk("manifest-refs.apk", &apk_bytes);
+
+    let out = Command::new(fe_bin())
+        .args(["-t", "man", apk.to_str().unwrap(), "-x"])
+        .output()
+        .expect("fe -t man app.apk -x");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let xml = String::from_utf8_lossy(&out.stdout);
+
+    // Resource reference resolved to its concrete ARSC string value.
+    assert!(
+        xml.contains(r#"android:versionName="FE Demo""#),
+        "expected plaintext versionName, got:\n{xml}"
+    );
+    assert!(
+        !xml.contains("@string/app_name"),
+        "unexpected symbolic @string reference:\n{xml}"
+    );
+
+    // XML entities decoded once, never double-escaped into `&amp;quot;` etc.
+    assert!(
+        !xml.contains("&amp;quot;") && !xml.contains("&amp;amp;"),
+        "entities were double-escaped:\n{xml}"
+    );
+    assert!(
+        xml.contains(r#"escapedAttr="&quot;1.0&quot; &amp; &lt;tag&gt; &apos;x&apos;""#),
+        "attribute entities not escaped correctly:\n{xml}"
+    );
+    assert!(
+        xml.contains(r#"android:versionCode="1" android:versionName="1.0" >"#),
+        "CDATA entities were not unescaped:\n{xml}"
+    );
+}

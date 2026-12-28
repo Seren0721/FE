@@ -106,6 +106,35 @@ impl ResourceTable {
         Some(format!("@{}", entry.full_name))
     }
 
+    /// Resolves a resource ID into its concrete value from `resources.arsc` for plain-text
+    /// XML restoration (e.g. `@string/ver` -> `1.0`). Falls back to the symbolic
+    /// `@type/name` reference when no concrete value is available (framework/attr/missing).
+    pub fn resolve_xml_value(&self, res_id: u32) -> Option<String> {
+        self.resolve_xml_value_inner(res_id, 0)
+    }
+
+    fn resolve_xml_value_inner(&self, res_id: u32, depth: usize) -> Option<String> {
+        if depth > 8 || android_framework_db::format_framework_ref(res_id).is_some() {
+            return self.resolve_xml_ref(res_id);
+        }
+        let entry = self.entries.get(&res_id)?;
+        if entry.type_name == "attr" {
+            return self.resolve_xml_ref(res_id);
+        }
+        let value = entry
+            .values
+            .iter()
+            .min_by_key(|v| if v.config == "default" { 0u8 } else { 1u8 })
+            .and_then(|v| v.value.as_ref())?;
+        let resolved = match value {
+            AxmlValue::String(s) => Some(s.clone()),
+            AxmlValue::Reference(0) => Some("@null".into()),
+            AxmlValue::Reference(r) => self.resolve_xml_value_inner(*r, depth + 1),
+            other => Some(other.as_display_string()),
+        };
+        resolved.or_else(|| self.resolve_xml_ref(res_id))
+    }
+
     /// Reverse lookup: resolves `@string/app_name`, `@android:style/Theme.Material`, or `@0x7f010000`
     /// back into its 32-bit Android Resource ID for binary AXML compilation.
     pub fn resolve_ref_to_id(&self, reference: &str) -> Option<u32> {
