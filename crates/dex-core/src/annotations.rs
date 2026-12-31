@@ -52,10 +52,24 @@ impl DecodedAnnotation {
             "runtime"
         };
         let mut out = format!("{indent}.annotation {visibility} {desc}\n");
+        let child_indent = format!("{indent}    ");
         for (k, v) in &self.elements {
-            out.push_str(&format!("{indent}    {k} = {v}\n"));
+            let nested = v.replace('\n', &format!("\n{child_indent}"));
+            out.push_str(&format!("{child_indent}{k} = {nested}\n"));
         }
         out.push_str(&format!("{indent}.end annotation\n"));
+        out
+    }
+
+    /// Formats this annotation as a nested `.subannotation ... .end subannotation` block.
+    fn format_smali_subannotation(&self) -> String {
+        let desc = format!("L{};", self.type_name.replace('.', "/"));
+        let mut out = format!(".subannotation {desc}");
+        for (k, v) in &self.elements {
+            let nested = v.replace('\n', "\n    ");
+            out.push_str(&format!("\n    {k} = {nested}"));
+        }
+        out.push_str("\n.end subannotation");
         out
     }
 
@@ -462,7 +476,14 @@ impl<'a> DexFile<'a> {
                                 "value" | "path" | "uri" | "url" | "schemes" | "hosts"
                             )
                         })
-                        .map(|(_, v)| v.trim_matches('"').trim_matches('{').trim_matches('}').trim().trim_matches('"').to_string())
+                        .map(|(_, v)| {
+                            v.trim_matches('"')
+                                .trim_matches('{')
+                                .trim_matches('}')
+                                .trim()
+                                .trim_matches('"')
+                                .to_string()
+                        })
                         .unwrap_or_default();
                     if !is_named_router && !looks_like_route_annotation_value(&route_val) {
                         continue;
@@ -470,11 +491,7 @@ impl<'a> DexFile<'a> {
                     let class_type_idx = read_u32(self.data, off).unwrap_or(0);
                     if let Ok(cls_desc) = self.get_type_descriptor(class_type_idx) {
                         let cls = format_type_descriptor(&cls_desc);
-                        let ann_short = dec
-                            .type_name
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(&dec.type_name);
+                        let ann_short = dec.type_name.rsplit('.').next().unwrap_or(&dec.type_name);
                         let route_detail = if route_val.is_empty() {
                             format!("@{ann_short}")
                         } else {
@@ -600,8 +617,9 @@ impl<'a> DexFile<'a> {
             .unwrap_or(&type_name)
             .to_string();
 
-        let mut elements = Vec::with_capacity(elem_count.min(32));
-        for _ in 0..elem_count.min(32) {
+        let elem_limit = elem_count.min(self.data.len());
+        let mut elements = Vec::with_capacity(elem_limit);
+        for _ in 0..elem_limit {
             let name_idx = next_uleb(self.data, pos).ok()?;
             let key = self.get_string(name_idx).ok()?;
             let val = self.read_encoded_value(pos, depth + 1)?;
@@ -632,27 +650,23 @@ impl<'a> DexFile<'a> {
                 }
                 let v = self.data[*pos] as i8;
                 *pos += 1;
-                Some(v.to_string())
+                Some(format!("{v}t"))
             }
             0x02 | 0x04 | 0x06 => {
                 // SHORT / INT / LONG (signed LE)
                 let n = (val_arg + 1).min(8);
                 let v = read_signed_le(self.data, pos, n)?;
-                if val_type == 0x06 {
-                    Some(format!("{v}L"))
-                } else {
-                    Some(v.to_string())
+                match val_type {
+                    0x02 => Some(format!("{v}s")),
+                    0x06 => Some(format!("{v}L")),
+                    _ => Some(v.to_string()),
                 }
             }
             0x03 => {
                 // CHAR (unsigned LE)
                 let n = (val_arg + 1).min(2);
                 let v = read_unsigned_le(self.data, pos, n)? as u32;
-                Some(
-                    char::from_u32(v)
-                        .map(|c| format!("{c:?}"))
-                        .unwrap_or_else(|| v.to_string()),
-                )
+                Some(format_java_char_lit(v))
             }
             0x10 => {
                 // FLOAT (right zero-extended into 4 bytes)
@@ -663,7 +677,7 @@ impl<'a> DexFile<'a> {
                 let mut buf = [0u8; 4];
                 buf[4 - n..4].copy_from_slice(&self.data[*pos..*pos + n]);
                 *pos += n;
-                Some(format!("{}f", f32::from_le_bytes(buf)))
+                Some(format_smali_float(f32::from_le_bytes(buf)))
             }
             0x11 => {
                 // DOUBLE (right zero-extended into 8 bytes)
@@ -674,7 +688,7 @@ impl<'a> DexFile<'a> {
                 let mut buf = [0u8; 8];
                 buf[8 - n..8].copy_from_slice(&self.data[*pos..*pos + n]);
                 *pos += n;
-                Some(format!("{}d", f64::from_le_bytes(buf)))
+                Some(format_smali_double(f64::from_le_bytes(buf)))
             }
             0x15 | 0x16 => {
                 // METHOD_TYPE / METHOD_HANDLE
@@ -687,52 +701,43 @@ impl<'a> DexFile<'a> {
                 let n = (val_arg + 1).min(4);
                 let idx = read_unsigned_le(self.data, pos, n)? as u32;
                 let s = self.get_string(idx).ok()?;
-                Some(format!("{s:?}"))
+                Some(format_java_string_lit(&s))
             }
             0x18 => {
-                // TYPE
+                // TYPE: keep the full type descriptor so smali reassembly stays lossless
                 let n = (val_arg + 1).min(4);
                 let idx = read_unsigned_le(self.data, pos, n)? as u32;
                 let d = self.get_type_descriptor(idx).ok()?;
-                let full = format_type_descriptor(&d);
-                let short = full.rsplit('.').next().unwrap_or(&full);
-                Some(format!("{short}.class"))
+                Some(d)
             }
             0x19 | 0x1b => {
-                // FIELD / ENUM
+                // FIELD / ENUM: keep full class + field type descriptors
                 let n = (val_arg + 1).min(4);
                 let idx = read_unsigned_le(self.data, pos, n)? as u32;
-                let (cls_desc, _, fname) = self.get_field_ref(idx).ok()?;
-                let full = format_type_descriptor(&cls_desc);
-                let short = full.rsplit('.').next().unwrap_or(&full);
-                Some(format!("{short}.{fname}"))
+                let (cls_desc, type_desc, fname) = self.get_field_ref(idx).ok()?;
+                Some(format!("{cls_desc}->{fname}:{type_desc}"))
             }
             0x1a => {
-                // METHOD
+                // METHOD: keep full class + prototype descriptors
                 let n = (val_arg + 1).min(4);
                 let idx = read_unsigned_le(self.data, pos, n)? as u32;
-                let (cls_desc, _, _, mname) = self.get_method_ref(idx).ok()?;
-                let full = format_type_descriptor(&cls_desc);
-                let short = full.rsplit('.').next().unwrap_or(&full);
-                Some(format!("{short}::{mname}"))
+                let (cls_desc, params, ret, mname) = self.get_method_ref(idx).ok()?;
+                Some(format!("{cls_desc}->{mname}({}){ret}", params.concat()))
             }
             0x1c => {
-                // ARRAY
+                // ARRAY: always preserve array braces, even for 0/1 elements
                 let size = next_uleb(self.data, pos).ok()? as usize;
-                let mut items = Vec::with_capacity(size.min(32));
-                for _ in 0..size.min(32) {
+                let item_limit = size.min(self.data.len());
+                let mut items = Vec::with_capacity(item_limit);
+                for _ in 0..item_limit {
                     items.push(self.read_encoded_value(pos, depth + 1)?);
                 }
-                if items.len() == 1 {
-                    Some(items.into_iter().next().unwrap())
-                } else {
-                    Some(format!("{{{}}}", items.join(", ")))
-                }
+                Some(format!("{{{}}}", items.join(", ")))
             }
             0x1d => {
                 // Nested ANNOTATION
                 let nested = self.read_encoded_annotation_at(pos, depth + 1)?;
-                Some(nested.format_java())
+                Some(nested.format_smali_subannotation())
             }
             0x1e => Some("null".into()),
             0x1f => Some(if val_arg != 0 { "true" } else { "false" }.into()),
@@ -845,7 +850,13 @@ impl<'a> DexFile<'a> {
                 let size = next_uleb(self.data, pos).ok()? as usize;
                 let mut hit = false;
                 for _ in 0..size.min(256) {
-                    if self.scan_encoded_value_refs(pos, depth + 1, hit_strings, hit_types, hit_fields)? {
+                    if self.scan_encoded_value_refs(
+                        pos,
+                        depth + 1,
+                        hit_strings,
+                        hit_types,
+                        hit_fields,
+                    )? {
                         hit = true;
                     }
                 }
@@ -857,7 +868,13 @@ impl<'a> DexFile<'a> {
                 let mut hit = hit_types.contains(&type_idx);
                 for _ in 0..elem_count.min(64) {
                     let _name_idx = next_uleb(self.data, pos).ok()?;
-                    if self.scan_encoded_value_refs(pos, depth + 1, hit_strings, hit_types, hit_fields)? {
+                    if self.scan_encoded_value_refs(
+                        pos,
+                        depth + 1,
+                        hit_strings,
+                        hit_types,
+                        hit_fields,
+                    )? {
                         hit = true;
                     }
                 }
@@ -1016,6 +1033,44 @@ fn format_java_char_lit(code: u32) -> String {
     }
 }
 
+fn format_smali_float(f: f32) -> String {
+    if f.is_nan() {
+        "NaNf".into()
+    } else if f.is_infinite() {
+        if f.is_sign_negative() {
+            "-Infinityf".into()
+        } else {
+            "Infinityf".into()
+        }
+    } else {
+        let mut s = format!("{f}");
+        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+            s.push_str(".0");
+        }
+        s.push('f');
+        s
+    }
+}
+
+fn format_smali_double(d: f64) -> String {
+    if d.is_nan() {
+        "NaNd".into()
+    } else if d.is_infinite() {
+        if d.is_sign_negative() {
+            "-Infinityd".into()
+        } else {
+            "Infinityd".into()
+        }
+    } else {
+        let mut s = format!("{d}");
+        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+            s.push_str(".0");
+        }
+        s.push('d');
+        s
+    }
+}
+
 fn format_java_string_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -1131,7 +1186,10 @@ fn looks_like_route_annotation_value(val: &str) -> bool {
     }
     if let Some((scheme, rest)) = s.split_once("://") {
         let lower = scheme.to_ascii_lowercase();
-        if matches!(lower.as_str(), "http" | "https" | "file" | "content" | "data") {
+        if matches!(
+            lower.as_str(),
+            "http" | "https" | "file" | "content" | "data"
+        ) {
             return false;
         }
         return scheme.len() >= 2
@@ -1147,11 +1205,7 @@ fn is_router_annotation_desc(desc: &str) -> bool {
     if !desc.starts_with('L') || !desc.ends_with(';') {
         return false;
     }
-    let simple = desc
-        .trim_end_matches(';')
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
+    let simple = desc.trim_end_matches(';').rsplit('/').next().unwrap_or("");
     let simple_lower = simple.to_ascii_lowercase();
     if matches!(
         simple_lower.as_str(),
@@ -1171,5 +1225,7 @@ fn is_router_annotation_desc(desc: &str) -> bool {
     }
     let desc_lower = desc.to_ascii_lowercase();
     (desc_lower.contains("router") || desc_lower.contains("deeplink"))
-        && (simple_lower.contains("route") || simple_lower.contains("uri") || simple_lower.contains("launcher"))
+        && (simple_lower.contains("route")
+            || simple_lower.contains("uri")
+            || simple_lower.contains("launcher"))
 }

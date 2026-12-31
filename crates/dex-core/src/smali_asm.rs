@@ -42,8 +42,45 @@ struct SmaliClass {
     super_descriptor: Option<String>,
     source_file: Option<String>,
     interfaces: Vec<String>,
+    annotations: Vec<SmaliAnnotation>,
     fields: Vec<SmaliField>,
     methods: Vec<SmaliMethod>,
+}
+
+#[derive(Debug, Clone)]
+struct SmaliAnnotation {
+    /// DEX visibility: 0 = build, 1 = runtime, 2 = system.
+    visibility: u8,
+    type_desc: String,
+    elements: Vec<(String, SmaliEncodedValue)>,
+}
+
+#[derive(Debug, Clone)]
+enum SmaliEncodedValue {
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    String(String),
+    Type(String),
+    Field {
+        class_desc: String,
+        name: String,
+        type_desc: String,
+    },
+    Method {
+        class_desc: String,
+        name: String,
+        params: Vec<String>,
+        return_type: String,
+    },
+    Array(Vec<SmaliEncodedValue>),
+    Annotation(SmaliAnnotation),
+    Null,
+    Bool(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +103,7 @@ struct SmaliField {
     type_desc: String,
     access_flags: u32,
     initial_value: Option<SmaliStaticValue>,
+    annotations: Vec<SmaliAnnotation>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +116,7 @@ struct SmaliMethod {
     locals_directive: Option<u16>,
     items: Vec<MethodItem>,
     catches: Vec<SmaliCatch>,
+    annotations: Vec<SmaliAnnotation>,
     has_code: bool,
 }
 
@@ -336,13 +375,15 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
     let mut super_descriptor: Option<String> = None;
     let mut source_file: Option<String> = None;
     let mut interfaces: Vec<String> = Vec::new();
+    let mut annotations: Vec<SmaliAnnotation> = Vec::new();
     let mut fields: Vec<SmaliField> = Vec::new();
     let mut methods: Vec<SmaliMethod> = Vec::new();
 
     let lines: Vec<&str> = src.lines().collect();
     let mut i = 0usize;
-    let mut skip_annotation_depth = 0usize;
     let mut in_field_block = false;
+    let mut annotated_field_idx: Option<usize> = None;
+    let mut in_param_block = false;
     let mut cur_method: Option<SmaliMethod> = None;
 
     while i < lines.len() {
@@ -353,31 +394,42 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
             continue;
         }
 
-        // Skip nested .annotation / .subannotation blocks cleanly
-        if skip_annotation_depth > 0 {
-            if raw.starts_with(".annotation") || raw.starts_with(".subannotation") {
-                skip_annotation_depth += 1;
-            } else if raw.starts_with(".end annotation") || raw.starts_with(".end subannotation") {
-                skip_annotation_depth -= 1;
-            }
-            continue;
-        }
-        if raw.starts_with(".annotation") || raw.starts_with(".subannotation") {
-            skip_annotation_depth += 1;
-            continue;
-        }
         if in_field_block {
-            if raw.starts_with(".end field") {
+            if raw == ".end field" {
                 in_field_block = false;
+                annotated_field_idx = None;
+            } else if let Some(rest) = raw.strip_prefix(".annotation ")
+                && let Some(fi) = annotated_field_idx
+                && let Some(field) = fields.get_mut(fi)
+            {
+                field
+                    .annotations
+                    .push(parse_annotation_block(&lines, &mut i, line_no, rest)?);
             }
             continue;
         }
 
         if let Some(ref mut method) = cur_method {
             if raw == ".end method" {
+                in_param_block = false;
                 if let Some(done) = cur_method.take() {
                     methods.push(done);
                 }
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix(".annotation ") {
+                let ann = parse_annotation_block(&lines, &mut i, line_no, rest)?;
+                if !in_param_block {
+                    method.annotations.push(ann);
+                }
+                continue;
+            }
+            if raw == ".param" || raw.starts_with(".param ") {
+                in_param_block = true;
+                continue;
+            }
+            if raw == ".end param" {
+                in_param_block = false;
                 continue;
             }
             if let Some(rest) = raw.strip_prefix(".registers ") {
@@ -393,8 +445,6 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
                 continue;
             }
             if raw.starts_with(".line ")
-                || raw.starts_with(".param ")
-                || raw == ".end param"
                 || raw.starts_with(".local ")
                 || raw.starts_with(".end local")
                 || raw.starts_with(".restart local")
@@ -507,7 +557,9 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
         }
 
         // Top-level class directives
-        if let Some(rest) = raw.strip_prefix(".class ") {
+        if let Some(rest) = raw.strip_prefix(".annotation ") {
+            annotations.push(parse_annotation_block(&lines, &mut i, line_no, rest)?);
+        } else if let Some(rest) = raw.strip_prefix(".class ") {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             let Some(&last_tok) = tokens.last() else {
                 return Err(SmaliAsmError::Syntax {
@@ -553,11 +605,13 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
                     None
                 }
             });
+            let field_idx = fields.len();
             fields.push(SmaliField {
                 name: fname.to_string(),
                 type_desc,
                 access_flags: fflags,
                 initial_value,
+                annotations: Vec::new(),
             });
             // Look ahead to see if `.end field` closes an annotated field block
             if let Some(next_nonempty) = lines[i..].iter().find_map(|l| {
@@ -566,6 +620,7 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
             }) && next_nonempty.starts_with(".annotation")
             {
                 in_field_block = true;
+                annotated_field_idx = Some(field_idx);
             }
         } else if raw.starts_with(".end field") {
             in_field_block = false;
@@ -592,6 +647,7 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
                 locals_directive: None,
                 items: Vec::new(),
                 catches: Vec::new(),
+                annotations: Vec::new(),
                 has_code: false,
             });
         }
@@ -613,9 +669,637 @@ fn parse_smali_class(src: &str) -> Result<SmaliClass, SmaliAsmError> {
         super_descriptor: super_descriptor.or_else(|| Some("Ljava/lang/Object;".into())),
         source_file,
         interfaces,
+        annotations,
         fields,
         methods,
     })
+}
+
+// ============================= Annotation Parsing =============================
+
+fn parse_annotation_block(
+    lines: &[&str],
+    i: &mut usize,
+    header_line: usize,
+    header: &str,
+) -> Result<SmaliAnnotation, SmaliAsmError> {
+    let mut parts = header.splitn(2, char::is_whitespace);
+    let vis_tok = parts.next().unwrap_or("").trim();
+    let type_tok = parts.next().unwrap_or("").trim();
+    let visibility = match vis_tok {
+        "build" => 0u8,
+        "runtime" => 1u8,
+        "system" => 2u8,
+        _ => {
+            return Err(SmaliAsmError::Syntax {
+                line: header_line,
+                message: format!("invalid annotation visibility '{vis_tok}'"),
+            });
+        }
+    };
+    if type_tok.is_empty() {
+        return Err(SmaliAsmError::Syntax {
+            line: header_line,
+            message: "missing annotation type descriptor".into(),
+        });
+    }
+    let type_desc = normalize_type_descriptor(type_tok);
+
+    let mut elements: Vec<(String, SmaliEncodedValue)> = Vec::new();
+    loop {
+        if *i >= lines.len() {
+            return Err(SmaliAsmError::Syntax {
+                line: header_line,
+                message: "unclosed .annotation block (missing .end annotation)".into(),
+            });
+        }
+        let line_no = *i + 1;
+        let raw = strip_comment(lines[*i]).trim().to_string();
+        *i += 1;
+        if raw.is_empty() {
+            continue;
+        }
+        if raw == ".end annotation" {
+            break;
+        }
+        if raw.starts_with(".annotation") || raw.starts_with(".subannotation") {
+            continue;
+        }
+        let (name_part, rhs_part) = raw.split_once('=').ok_or_else(|| SmaliAsmError::Syntax {
+            line: line_no,
+            message: format!("expected 'name = value' in annotation, got '{raw}'"),
+        })?;
+        let name = name_part.trim();
+        if name.is_empty() {
+            return Err(SmaliAsmError::Syntax {
+                line: line_no,
+                message: "empty annotation element name".into(),
+            });
+        }
+        let mut value_text = rhs_part.trim().to_string();
+        let mut value_line = line_no;
+        while !annotation_value_complete(&value_text) {
+            if *i >= lines.len() {
+                return Err(SmaliAsmError::Syntax {
+                    line: line_no,
+                    message: format!("unclosed value for annotation element '{name}'"),
+                });
+            }
+            let cont = strip_comment(lines[*i]).trim();
+            *i += 1;
+            if cont.is_empty() {
+                continue;
+            }
+            if cont == ".end annotation" {
+                return Err(SmaliAsmError::Syntax {
+                    line: line_no,
+                    message: format!("unclosed value for annotation element '{name}'"),
+                });
+            }
+            if value_text.is_empty() {
+                value_line = *i;
+                value_text.push_str(cont);
+            } else {
+                value_text.push('\n');
+                value_text.push_str(cont);
+            }
+        }
+        let mut vp = AnnotationValueParser::new(&value_text, value_line);
+        let val = vp.parse_value()?;
+        vp.skip_ws();
+        if vp.pos < vp.s.len() {
+            return Err(SmaliAsmError::Syntax {
+                line: vp.current_line(),
+                message: format!(
+                    "unexpected trailing text in annotation value for '{name}': '{}'",
+                    &vp.s[vp.pos..]
+                ),
+            });
+        }
+        elements.push((name.to_string(), val));
+    }
+
+    Ok(SmaliAnnotation {
+        visibility,
+        type_desc,
+        elements,
+    })
+}
+
+fn annotation_value_complete(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let mut pos = 0usize;
+    let mut brace_depth = 0i32;
+    let mut sub_depth = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if in_double || in_single {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if in_double && b == b'"' {
+                in_double = false;
+            } else if in_single && b == b'\'' {
+                in_single = false;
+            }
+            pos += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_double = true;
+                pos += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                pos += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                pos += 1;
+            }
+            b'}' => {
+                brace_depth -= 1;
+                pos += 1;
+            }
+            b'.' if t[pos..].starts_with(".end subannotation")
+                && keyword_boundary(t, pos + ".end subannotation".len()) =>
+            {
+                sub_depth -= 1;
+                pos += ".end subannotation".len();
+            }
+            b'.' if t[pos..].starts_with(".subannotation")
+                && keyword_boundary(t, pos + ".subannotation".len()) =>
+            {
+                sub_depth += 1;
+                pos += ".subannotation".len();
+            }
+            _ => pos += 1,
+        }
+    }
+    brace_depth <= 0 && sub_depth <= 0
+}
+
+fn keyword_boundary(s: &str, pos: usize) -> bool {
+    match s.as_bytes().get(pos) {
+        None => true,
+        Some(&b) => b.is_ascii_whitespace() || b == b';' || b == b',' || b == b'}' || b == b'{',
+    }
+}
+
+struct AnnotationValueParser<'a> {
+    s: &'a str,
+    pos: usize,
+    base_line: usize,
+}
+
+impl<'a> AnnotationValueParser<'a> {
+    fn new(s: &'a str, base_line: usize) -> Self {
+        Self {
+            s,
+            pos: 0,
+            base_line,
+        }
+    }
+
+    fn current_line(&self) -> usize {
+        self.base_line
+            + self.s[..self.pos.min(self.s.len())]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+    }
+
+    fn err(&self, message: impl Into<String>) -> SmaliAsmError {
+        SmaliAsmError::Syntax {
+            line: self.current_line(),
+            message: message.into(),
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.s[self.pos..].chars().next() {
+            if c.is_whitespace() {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn eat_keyword(&mut self, kw: &str) -> bool {
+        if self.s[self.pos..].starts_with(kw) && keyword_boundary(self.s, self.pos + kw.len()) {
+            self.pos += kw.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn read_token(&mut self) -> String {
+        self.skip_ws();
+        let start = self.pos;
+        while let Some(c) = self.s[self.pos..].chars().next() {
+            if c.is_whitespace() || c == ',' || c == '}' {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+        self.s[start..self.pos].to_string()
+    }
+
+    fn parse_value(&mut self) -> Result<SmaliEncodedValue, SmaliAsmError> {
+        self.skip_ws();
+        if self.s[self.pos..].starts_with(".subannotation") {
+            return self.parse_subannotation();
+        }
+        match self.s[self.pos..].chars().next() {
+            Some('{') => self.parse_array(),
+            Some('"') => {
+                let s = self.parse_quoted_string()?;
+                Ok(SmaliEncodedValue::String(s))
+            }
+            Some('\'') => {
+                let c = self.parse_char_literal()?;
+                Ok(SmaliEncodedValue::Char(c))
+            }
+            Some(_) => {
+                let tok = self.read_token();
+                self.classify_token(&tok)
+            }
+            None => Err(self.err("unexpected end of annotation value")),
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<SmaliEncodedValue, SmaliAsmError> {
+        self.skip_ws();
+        if !self.s[self.pos..].starts_with('{') {
+            return Err(self.err("expected '{'"));
+        }
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.s[self.pos..].chars().next() {
+                Some('}') => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(self.err("unclosed annotation array")),
+                _ => {}
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.s[self.pos..].chars().next() {
+                Some(',') => {
+                    self.pos += 1;
+                }
+                Some('}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(self.err(format!(
+                        "expected ',' or '}}' in annotation array near '{}'",
+                        &self.s[self.pos..self.pos.min(self.s.len()).min(self.pos + 24)]
+                    )));
+                }
+            }
+        }
+        Ok(SmaliEncodedValue::Array(items))
+    }
+
+    fn parse_subannotation(&mut self) -> Result<SmaliEncodedValue, SmaliAsmError> {
+        if !self.eat_keyword(".subannotation") {
+            return Err(self.err("expected .subannotation"));
+        }
+        self.skip_ws();
+        let type_tok = self.read_token();
+        if type_tok.is_empty() {
+            return Err(self.err("missing .subannotation type descriptor"));
+        }
+        let type_desc = normalize_type_descriptor(&type_tok);
+        let mut elements = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.eat_keyword(".end") {
+                self.skip_ws();
+                if !self.eat_keyword("subannotation") {
+                    return Err(self.err("expected '.end subannotation'"));
+                }
+                break;
+            }
+            if self.pos >= self.s.len() {
+                return Err(self.err("unclosed .subannotation block"));
+            }
+            let name_start = self.pos;
+            let Some(eq_rel) =
+                self.s[self.pos..].find(|c: char| c == '=' || c == '\n' || c == '\r')
+            else {
+                return Err(self.err("unclosed .subannotation block"));
+            };
+            if self.s.as_bytes()[self.pos + eq_rel] != b'=' {
+                return Err(self.err("expected 'name = value' in .subannotation"));
+            }
+            self.pos += eq_rel;
+            let name = self.s[name_start..self.pos].trim().to_string();
+            if name.is_empty() {
+                return Err(self.err("empty element name in .subannotation"));
+            }
+            self.pos += 1; // '='
+            let val = self.parse_value()?;
+            elements.push((name, val));
+        }
+        Ok(SmaliEncodedValue::Annotation(SmaliAnnotation {
+            visibility: 1,
+            type_desc,
+            elements,
+        }))
+    }
+
+    fn parse_quoted_string(&mut self) -> Result<String, SmaliAsmError> {
+        let start = self.pos;
+        self.pos += 1; // opening quote
+        let mut escaped = false;
+        let mut closed = false;
+        while let Some(c) = self.s[self.pos..].chars().next() {
+            self.pos += c.len_utf8();
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(self.err("unterminated string literal in annotation"));
+        }
+        parse_quoted_string(&self.s[start..self.pos], self.current_line())
+    }
+
+    fn parse_char_literal(&mut self) -> Result<u16, SmaliAsmError> {
+        self.pos += 1; // opening '
+        let start = self.pos;
+        let mut escaped = false;
+        let mut closed = false;
+        while let Some(c) = self.s[self.pos..].chars().next() {
+            self.pos += c.len_utf8();
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '\'' {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return Err(self.err("unterminated char literal in annotation"));
+        }
+        let inner = &self.s[start..self.pos - 1];
+        let mut chars = inner.chars();
+        let first = chars.next().ok_or_else(|| self.err("empty char literal"))?;
+        if first == '\\' {
+            let esc = chars
+                .next()
+                .ok_or_else(|| self.err("incomplete char escape"))?;
+            let v: u32 = match esc {
+                '0' => 0,
+                'b' => 0x08,
+                't' => 0x09,
+                'n' => 0x0a,
+                'f' => 0x0c,
+                'r' => 0x0d,
+                '\'' => 0x27,
+                '"' => 0x22,
+                '\\' => 0x5c,
+                'u' => {
+                    let rest: String = chars.collect();
+                    if let Some(hex) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+                        u32::from_str_radix(hex, 16)
+                            .map_err(|_| self.err("invalid \\u{...} char escape"))?
+                    } else if rest.len() == 4 {
+                        u32::from_str_radix(&rest, 16)
+                            .map_err(|_| self.err("invalid \\uXXXX char escape"))?
+                    } else {
+                        return Err(self.err("invalid \\u char escape"));
+                    }
+                }
+                'x' => {
+                    let rest: String = chars.collect();
+                    u32::from_str_radix(&rest, 16)
+                        .map_err(|_| self.err("invalid \\x char escape"))?
+                }
+                other => other as u32,
+            };
+            return u16::try_from(v).map_err(|_| self.err("char escape out of range"));
+        }
+        if chars.next().is_some() {
+            return Err(self.err("char literal contains more than one character"));
+        }
+        Ok(first as u32 as u16)
+    }
+
+    fn classify_token(&self, tok: &str) -> Result<SmaliEncodedValue, SmaliAsmError> {
+        match tok {
+            "true" => return Ok(SmaliEncodedValue::Bool(true)),
+            "false" => return Ok(SmaliEncodedValue::Bool(false)),
+            "null" => return Ok(SmaliEncodedValue::Null),
+            "NaN" | "NaNf" | "NaNd" => return Ok(SmaliEncodedValue::Float(f32::NAN)),
+            "Infinityf" | "inf" | "inff" | "Infinity" | "infinity" => {
+                return Ok(SmaliEncodedValue::Float(f32::INFINITY));
+            }
+            "-Infinityf" | "-inf" | "-inff" | "-Infinity" | "-infinity" => {
+                return Ok(SmaliEncodedValue::Float(f32::NEG_INFINITY));
+            }
+            _ => {}
+        }
+        if tok.is_empty() {
+            return Err(self.err("empty annotation value"));
+        }
+        if let Some(base) = tok.strip_suffix(".class") {
+            // Legacy FE disasm printed only the simple class name. Recover the implicit
+            // java.lang package for common JDK types (e.g. `Exception.class`).
+            let desc = if matches!(
+                base,
+                "Object"
+                    | "Class"
+                    | "String"
+                    | "Throwable"
+                    | "Exception"
+                    | "RuntimeException"
+                    | "IllegalArgumentException"
+                    | "IllegalStateException"
+                    | "NullPointerException"
+                    | "UnsupportedOperationException"
+                    | "IndexOutOfBoundsException"
+                    | "Number"
+                    | "Integer"
+                    | "Boolean"
+                    | "Long"
+                    | "Double"
+                    | "Float"
+                    | "Short"
+                    | "Byte"
+                    | "Character"
+                    | "Void"
+                    | "Enum"
+                    | "Iterable"
+                    | "Runnable"
+                    | "Thread"
+            ) && !base.contains('.')
+                && !base.contains('/')
+            {
+                format!("Ljava/lang/{base};")
+            } else {
+                normalize_type_descriptor(base)
+            };
+            return Ok(SmaliEncodedValue::Type(desc));
+        }
+        if tok.contains("->") {
+            let (cls, rest) = tok.split_once("->").unwrap();
+            let class_desc = normalize_type_descriptor(cls);
+            if rest.contains('(') {
+                let (name, params, return_type) =
+                    parse_method_signature(rest, self.current_line())?;
+                return Ok(SmaliEncodedValue::Method {
+                    class_desc,
+                    name,
+                    params,
+                    return_type,
+                });
+            }
+            let (name, ty) = rest.split_once(':').ok_or_else(|| {
+                self.err(format!("expected field:type in annotation value '{tok}'"))
+            })?;
+            return Ok(SmaliEncodedValue::Field {
+                class_desc,
+                name: name.trim().to_string(),
+                type_desc: normalize_type_descriptor(ty.trim()),
+            });
+        }
+        if tok.contains("::") {
+            // Legacy FE disasm syntax `Short::methodName` (lossy); best-effort `()V`.
+            let (cls, name) = tok.split_once("::").unwrap();
+            return Ok(SmaliEncodedValue::Method {
+                class_desc: normalize_type_descriptor(cls),
+                name: name.trim().to_string(),
+                params: Vec::new(),
+                return_type: "V".into(),
+            });
+        }
+        if let Some(v) = self.try_parse_number(tok)? {
+            return Ok(v);
+        }
+        if matches!(tok, "V" | "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D")
+            || tok.starts_with('L')
+            || tok.starts_with('[')
+        {
+            return Ok(SmaliEncodedValue::Type(normalize_type_descriptor(tok)));
+        }
+        if let Some((cls, name)) = tok.rsplit_once('.') {
+            // Legacy FE disasm syntax `Short.ENUM_CONSTANT`; assume enum type == class.
+            let class_desc = normalize_type_descriptor(cls);
+            return Ok(SmaliEncodedValue::Field {
+                type_desc: class_desc.clone(),
+                class_desc,
+                name: name.trim().to_string(),
+            });
+        }
+        Err(self.err(format!("unrecognized annotation value '{tok}'")))
+    }
+
+    fn try_parse_number(&self, tok: &str) -> Result<Option<SmaliEncodedValue>, SmaliAsmError> {
+        let starts_numeric = tok
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+')
+            || tok.starts_with('.');
+        if !starts_numeric {
+            return Ok(None);
+        }
+        let is_hex = tok.starts_with("0x")
+            || tok.starts_with("0X")
+            || tok.starts_with("-0x")
+            || tok.starts_with("-0X")
+            || tok.starts_with("+0x")
+            || tok.starts_with("+0X");
+        if !is_hex {
+            if let Some(num) = tok.strip_suffix(['f', 'F']) {
+                let f: f32 = num
+                    .parse()
+                    .map_err(|_| self.err(format!("invalid float literal '{tok}'")))?;
+                return Ok(Some(SmaliEncodedValue::Float(f)));
+            }
+            if let Some(num) = tok.strip_suffix(['d', 'D']) {
+                let d: f64 = num
+                    .parse()
+                    .map_err(|_| self.err(format!("invalid double literal '{tok}'")))?;
+                return Ok(Some(SmaliEncodedValue::Double(d)));
+            }
+            if tok.contains('.') || tok.contains('e') || tok.contains('E') {
+                let d: f64 = tok
+                    .parse()
+                    .map_err(|_| self.err(format!("invalid floating literal '{tok}'")))?;
+                return Ok(Some(SmaliEncodedValue::Double(d)));
+            }
+        }
+        if !(tok.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+')) {
+            return Ok(None);
+        }
+        let (core, kind) = match tok.chars().last() {
+            Some('t') | Some('T') => (&tok[..tok.len() - 1], 't'),
+            Some('s') | Some('S') => (&tok[..tok.len() - 1], 's'),
+            Some('L') | Some('l') => (&tok[..tok.len() - 1], 'L'),
+            _ => (tok, 'i'),
+        };
+        let (neg, body) = if let Some(r) = core.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = core.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, core)
+        };
+        let mag = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16)
+        } else {
+            body.parse::<u64>()
+        }
+        .map_err(|_| self.err(format!("invalid integer literal '{tok}'")))?;
+        let value = if neg {
+            (mag as i64).wrapping_neg()
+        } else {
+            mag as i64
+        };
+        Ok(Some(match kind {
+            't' => SmaliEncodedValue::Byte(value as i8),
+            's' => SmaliEncodedValue::Short(value as i16),
+            'L' => SmaliEncodedValue::Long(value),
+            _ => {
+                let int_val = if is_hex && !neg && mag <= u32::MAX as u64 {
+                    Some((mag as u32) as i32)
+                } else if value >= i32::MIN as i64 && value <= i32::MAX as i64 {
+                    Some(value as i32)
+                } else {
+                    None
+                };
+                match int_val {
+                    Some(i) => SmaliEncodedValue::Int(i),
+                    None => SmaliEncodedValue::Long(value),
+                }
+            }
+        }))
+    }
 }
 
 fn parse_catch_directive(raw: &str, line: usize) -> Result<SmaliCatch, SmaliAsmError> {
@@ -1215,6 +1899,8 @@ fn parse_quoted_string(raw: &str, line: usize) -> Result<String, SmaliAsmError> 
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000c}'),
             Some('0') => out.push('\0'),
             Some('\\') => out.push('\\'),
             Some('"') => out.push('"'),
@@ -1339,9 +2025,7 @@ fn parse_smali_static_value(
         return Ok(SmaliStaticValue::Char(ch));
     }
     let parse_int = |raw: &str| -> Result<i64, SmaliAsmError> {
-        let clean = raw
-            .trim_end_matches(['L', 'l', 't', 'T', 's', 'S'])
-            .trim();
+        let clean = raw.trim_end_matches(['L', 'l', 't', 'T', 's', 'S']).trim();
         let (neg, body) = if let Some(r) = clean.strip_prefix('-') {
             (true, r)
         } else {
@@ -1377,12 +2061,12 @@ fn parse_smali_static_value(
             } else if s == "Float.NEGATIVE_INFINITY" || s == "-Infinityf" {
                 f32::NEG_INFINITY
             } else {
-                s.trim_end_matches(['f', 'F'])
-                    .parse::<f32>()
-                    .map_err(|_| SmaliAsmError::Syntax {
+                s.trim_end_matches(['f', 'F']).parse::<f32>().map_err(|_| {
+                    SmaliAsmError::Syntax {
                         line: line_no,
                         message: format!("invalid float literal '{s}'"),
-                    })?
+                    }
+                })?
             };
             Ok(SmaliStaticValue::Float(f))
         }
@@ -1394,12 +2078,12 @@ fn parse_smali_static_value(
             } else if s == "Double.NEGATIVE_INFINITY" || s == "-Infinity" {
                 f64::NEG_INFINITY
             } else {
-                s.trim_end_matches(['d', 'D'])
-                    .parse::<f64>()
-                    .map_err(|_| SmaliAsmError::Syntax {
+                s.trim_end_matches(['d', 'D']).parse::<f64>().map_err(|_| {
+                    SmaliAsmError::Syntax {
                         line: line_no,
                         message: format!("invalid double literal '{s}'"),
-                    })?
+                    }
+                })?
             };
             Ok(SmaliStaticValue::Double(d))
         }
@@ -1851,6 +2535,115 @@ struct DexPools {
     method_idx: HashMap<MethodKey, u32>,
 }
 
+fn add_type_ref(t: &str, strings: &mut HashSet<String>, types: &mut HashSet<String>) {
+    strings.insert(t.to_string());
+    types.insert(t.to_string());
+}
+
+fn add_proto_ref(
+    p: &ProtoKey,
+    strings: &mut HashSet<String>,
+    types: &mut HashSet<String>,
+    protos: &mut HashSet<ProtoKey>,
+) {
+    let mut shorty = String::with_capacity(1 + p.params.len());
+    shorty.push(shorty_char(&p.return_type));
+    add_type_ref(&p.return_type, strings, types);
+    for param in &p.params {
+        shorty.push(shorty_char(param));
+        add_type_ref(param, strings, types);
+    }
+    strings.insert(shorty);
+    protos.insert(p.clone());
+}
+
+fn collect_annotation_refs(
+    ann: &SmaliAnnotation,
+    string_set: &mut HashSet<String>,
+    type_set: &mut HashSet<String>,
+    proto_set: &mut HashSet<ProtoKey>,
+    field_set: &mut HashSet<FieldKey>,
+    method_set: &mut HashSet<MethodKey>,
+) {
+    add_type_ref(&ann.type_desc, string_set, type_set);
+    for (name, value) in &ann.elements {
+        string_set.insert(name.clone());
+        collect_annotation_value_refs(
+            value, string_set, type_set, proto_set, field_set, method_set,
+        );
+    }
+}
+
+fn collect_annotation_value_refs(
+    value: &SmaliEncodedValue,
+    string_set: &mut HashSet<String>,
+    type_set: &mut HashSet<String>,
+    proto_set: &mut HashSet<ProtoKey>,
+    field_set: &mut HashSet<FieldKey>,
+    method_set: &mut HashSet<MethodKey>,
+) {
+    match value {
+        SmaliEncodedValue::Type(desc) => add_type_ref(desc, string_set, type_set),
+        SmaliEncodedValue::Field {
+            class_desc,
+            name,
+            type_desc,
+        } => {
+            add_type_ref(class_desc, string_set, type_set);
+            add_type_ref(type_desc, string_set, type_set);
+            string_set.insert(name.clone());
+            field_set.insert(FieldKey {
+                class_desc: class_desc.clone(),
+                name: name.clone(),
+                type_desc: type_desc.clone(),
+            });
+        }
+        SmaliEncodedValue::Method {
+            class_desc,
+            name,
+            params,
+            return_type,
+        } => {
+            add_type_ref(class_desc, string_set, type_set);
+            string_set.insert(name.clone());
+            let pk = ProtoKey {
+                return_type: return_type.clone(),
+                params: params.clone(),
+            };
+            add_proto_ref(&pk, string_set, type_set, proto_set);
+            method_set.insert(MethodKey {
+                class_desc: class_desc.clone(),
+                name: name.clone(),
+                proto: pk,
+            });
+        }
+        SmaliEncodedValue::String(s) => {
+            string_set.insert(s.clone());
+        }
+        SmaliEncodedValue::Array(items) => {
+            for item in items {
+                collect_annotation_value_refs(
+                    item, string_set, type_set, proto_set, field_set, method_set,
+                );
+            }
+        }
+        SmaliEncodedValue::Annotation(nested) => {
+            collect_annotation_refs(
+                nested, string_set, type_set, proto_set, field_set, method_set,
+            );
+        }
+        SmaliEncodedValue::Byte(_)
+        | SmaliEncodedValue::Short(_)
+        | SmaliEncodedValue::Char(_)
+        | SmaliEncodedValue::Int(_)
+        | SmaliEncodedValue::Long(_)
+        | SmaliEncodedValue::Float(_)
+        | SmaliEncodedValue::Double(_)
+        | SmaliEncodedValue::Null
+        | SmaliEncodedValue::Bool(_) => {}
+    }
+}
+
 fn collect_dex_pools(classes: &[SmaliClass]) -> DexPools {
     let mut string_set: HashSet<String> = HashSet::new();
     let mut type_set: HashSet<String> = HashSet::new();
@@ -1888,6 +2681,16 @@ fn collect_dex_pools(classes: &[SmaliClass]) -> DexPools {
         for iface in &cls.interfaces {
             add_type(iface, &mut string_set, &mut type_set);
         }
+        for ann in &cls.annotations {
+            collect_annotation_refs(
+                ann,
+                &mut string_set,
+                &mut type_set,
+                &mut proto_set,
+                &mut field_set,
+                &mut method_set,
+            );
+        }
         for f in &cls.fields {
             string_set.insert(f.name.clone());
             add_type(&f.type_desc, &mut string_set, &mut type_set);
@@ -1899,6 +2702,16 @@ fn collect_dex_pools(classes: &[SmaliClass]) -> DexPools {
                 name: f.name.clone(),
                 type_desc: f.type_desc.clone(),
             });
+            for ann in &f.annotations {
+                collect_annotation_refs(
+                    ann,
+                    &mut string_set,
+                    &mut type_set,
+                    &mut proto_set,
+                    &mut field_set,
+                    &mut method_set,
+                );
+            }
         }
         for m in &cls.methods {
             string_set.insert(m.name.clone());
@@ -1912,6 +2725,16 @@ fn collect_dex_pools(classes: &[SmaliClass]) -> DexPools {
                 name: m.name.clone(),
                 proto: pk,
             });
+            for ann in &m.annotations {
+                collect_annotation_refs(
+                    ann,
+                    &mut string_set,
+                    &mut type_set,
+                    &mut proto_set,
+                    &mut field_set,
+                    &mut method_set,
+                );
+            }
             for c in &m.catches {
                 if let Some(ref exc) = c.exception_desc {
                     add_type(exc, &mut string_set, &mut type_set);
@@ -2053,6 +2876,101 @@ fn collect_dex_pools(classes: &[SmaliClass]) -> DexPools {
         field_idx,
         methods,
         method_idx,
+    }
+}
+
+fn write_encoded_value(out: &mut Vec<u8>, val: &SmaliEncodedValue, pools: &DexPools) {
+    match val {
+        SmaliEncodedValue::Byte(b) => {
+            out.push(0x00);
+            out.push(*b as u8);
+        }
+        SmaliEncodedValue::Short(v) => write_signed_encoded(out, 0x02, *v as i64, 2),
+        SmaliEncodedValue::Char(v) => write_unsigned_encoded(out, 0x03, *v as u64, 2),
+        SmaliEncodedValue::Int(v) => write_signed_encoded(out, 0x04, *v as i64, 4),
+        SmaliEncodedValue::Long(v) => write_signed_encoded(out, 0x06, *v, 8),
+        SmaliEncodedValue::Float(f) => {
+            let raw = f.to_le_bytes();
+            let mut start = 0usize;
+            while start < 3 && raw[start] == 0 {
+                start += 1;
+            }
+            let len = 4 - start;
+            out.push((((len - 1) as u8) << 5) | 0x10);
+            out.extend_from_slice(&raw[start..]);
+        }
+        SmaliEncodedValue::Double(d) => {
+            let raw = d.to_le_bytes();
+            let mut start = 0usize;
+            while start < 7 && raw[start] == 0 {
+                start += 1;
+            }
+            let len = 8 - start;
+            out.push((((len - 1) as u8) << 5) | 0x11);
+            out.extend_from_slice(&raw[start..]);
+        }
+        SmaliEncodedValue::String(s) => {
+            let idx = pools.string_idx[s.as_str()];
+            write_unsigned_encoded(out, 0x17, idx as u64, 4);
+        }
+        SmaliEncodedValue::Type(desc) => {
+            let idx = pools.type_idx[desc.as_str()];
+            write_unsigned_encoded(out, 0x18, idx as u64, 4);
+        }
+        SmaliEncodedValue::Field {
+            class_desc,
+            name,
+            type_desc,
+        } => {
+            let idx = pools.field_idx[&FieldKey {
+                class_desc: class_desc.clone(),
+                name: name.clone(),
+                type_desc: type_desc.clone(),
+            }];
+            write_unsigned_encoded(out, 0x1b, idx as u64, 4);
+        }
+        SmaliEncodedValue::Method {
+            class_desc,
+            name,
+            params,
+            return_type,
+        } => {
+            let idx = pools.method_idx[&MethodKey {
+                class_desc: class_desc.clone(),
+                name: name.clone(),
+                proto: ProtoKey {
+                    return_type: return_type.clone(),
+                    params: params.clone(),
+                },
+            }];
+            write_unsigned_encoded(out, 0x1a, idx as u64, 4);
+        }
+        SmaliEncodedValue::Array(items) => {
+            out.push(0x1c); // VALUE_ARRAY
+            write_uleb128(out, items.len() as u32);
+            for item in items {
+                write_encoded_value(out, item, pools);
+            }
+        }
+        SmaliEncodedValue::Annotation(nested) => {
+            out.push(0x1d); // VALUE_ANNOTATION
+            write_encoded_annotation(out, nested, pools);
+        }
+        SmaliEncodedValue::Null => out.push(0x1e),
+        SmaliEncodedValue::Bool(b) => {
+            out.push(((if *b { 1u8 } else { 0u8 }) << 5) | 0x1f);
+        }
+    }
+}
+
+fn write_encoded_annotation(out: &mut Vec<u8>, ann: &SmaliAnnotation, pools: &DexPools) {
+    let type_idx = pools.type_idx[ann.type_desc.as_str()];
+    write_uleb128(out, type_idx);
+    write_uleb128(out, ann.elements.len() as u32);
+    for (name, value) in &ann.elements {
+        let name_idx = pools.string_idx[name.as_str()];
+        write_uleb128(out, name_idx);
+        write_encoded_value(out, value, pools);
     }
 }
 
@@ -2217,8 +3135,10 @@ fn build_dex_from_classes(classes: &[SmaliClass]) -> Result<AssembleOutput, Smal
         }
         static_fields.sort_by_key(|(idx, _, _, _)| *idx);
         instance_fields.sort_by_key(|&(idx, _)| idx);
-        let static_field_pairs: Vec<(u32, u32)> =
-            static_fields.iter().map(|&(idx, fl, _, _)| (idx, fl)).collect();
+        let static_field_pairs: Vec<(u32, u32)> = static_fields
+            .iter()
+            .map(|&(idx, fl, _, _)| (idx, fl))
+            .collect();
         class_static_entries.push(
             static_fields
                 .into_iter()
@@ -2299,12 +3219,139 @@ fn build_dex_from_classes(classes: &[SmaliClass]) -> Result<AssembleOutput, Smal
         let count = last_init_idx + 1;
         write_uleb128(&mut data, count as u32);
         for (_, td, val_opt) in sfields.iter().take(count) {
-            let val = val_opt.clone().unwrap_or_else(|| default_static_value_for_type(td));
+            let val = val_opt
+                .clone()
+                .unwrap_or_else(|| default_static_value_for_type(td));
             write_encoded_static_value(&mut data, &val, &pools.string_idx);
         }
     }
     if encoded_array_count > 0 {
         map_items.push((0x2005, encoded_array_count, encoded_array_first_off));
+    }
+
+    // 4c. Write annotation_item / annotation_set_item / annotations_directory_item
+    let mut class_set_slots: Vec<Option<usize>> = vec![None; classes.len()];
+    let mut field_set_slots: Vec<Vec<(u32, usize)>> = vec![Vec::new(); classes.len()];
+    let mut method_set_slots: Vec<Vec<(u32, usize)>> = vec![Vec::new(); classes.len()];
+    let mut set_specs: Vec<Vec<&SmaliAnnotation>> = Vec::new();
+
+    for (ci, cls) in classes.iter().enumerate() {
+        if !cls.annotations.is_empty() {
+            let slot = set_specs.len();
+            set_specs.push(cls.annotations.iter().collect());
+            class_set_slots[ci] = Some(slot);
+        }
+        for f in &cls.fields {
+            if f.annotations.is_empty() {
+                continue;
+            }
+            let fidx = pools.field_idx[&FieldKey {
+                class_desc: cls.descriptor.clone(),
+                name: f.name.clone(),
+                type_desc: f.type_desc.clone(),
+            }];
+            let slot = set_specs.len();
+            set_specs.push(f.annotations.iter().collect());
+            field_set_slots[ci].push((fidx, slot));
+        }
+        for m in &cls.methods {
+            if m.annotations.is_empty() {
+                continue;
+            }
+            let midx = pools.method_idx[&MethodKey {
+                class_desc: cls.descriptor.clone(),
+                name: m.name.clone(),
+                proto: ProtoKey {
+                    return_type: m.return_type.clone(),
+                    params: m.params.clone(),
+                },
+            }];
+            let slot = set_specs.len();
+            set_specs.push(m.annotations.iter().collect());
+            method_set_slots[ci].push((midx, slot));
+        }
+        field_set_slots[ci].sort_by_key(|&(idx, _)| idx);
+        method_set_slots[ci].sort_by_key(|&(idx, _)| idx);
+    }
+
+    let mut set_items: Vec<Vec<u32>> = Vec::with_capacity(set_specs.len());
+    let mut annotation_item_count = 0u32;
+    let mut annotation_item_first_off = 0u32;
+    for anns in &set_specs {
+        let mut ordered: Vec<&SmaliAnnotation> = anns.clone();
+        ordered.sort_by_key(|a| pools.type_idx[a.type_desc.as_str()]);
+        let mut item_offs = Vec::with_capacity(ordered.len());
+        for ann in ordered {
+            let off = data_off + data.len() as u32;
+            if annotation_item_count == 0 {
+                annotation_item_first_off = off;
+            }
+            annotation_item_count += 1;
+            data.push(ann.visibility);
+            write_encoded_annotation(&mut data, ann, &pools);
+            item_offs.push(off);
+        }
+        set_items.push(item_offs);
+    }
+
+    let mut set_item_offs: Vec<u32> = vec![0; set_specs.len()];
+    let mut annotation_set_count = 0u32;
+    let mut annotation_set_first_off = 0u32;
+    for (si, item_offs) in set_items.iter().enumerate() {
+        align4(&mut data);
+        let off = data_off + data.len() as u32;
+        if annotation_set_count == 0 {
+            annotation_set_first_off = off;
+        }
+        annotation_set_count += 1;
+        set_item_offs[si] = off;
+        data.extend_from_slice(&(item_offs.len() as u32).to_le_bytes());
+        for &item_off in item_offs {
+            data.extend_from_slice(&item_off.to_le_bytes());
+        }
+    }
+
+    let mut class_annotation_dir_offs: Vec<u32> = vec![0; classes.len()];
+    let mut annotation_dir_count = 0u32;
+    let mut annotation_dir_first_off = 0u32;
+    for ci in 0..classes.len() {
+        let class_ann_off = class_set_slots[ci]
+            .map(|slot| set_item_offs[slot])
+            .unwrap_or(0);
+        let field_entries = &field_set_slots[ci];
+        let method_entries = &method_set_slots[ci];
+        if class_ann_off == 0 && field_entries.is_empty() && method_entries.is_empty() {
+            continue;
+        }
+        align4(&mut data);
+        let off = data_off + data.len() as u32;
+        if annotation_dir_count == 0 {
+            annotation_dir_first_off = off;
+        }
+        annotation_dir_count += 1;
+        class_annotation_dir_offs[ci] = off;
+        data.extend_from_slice(&class_ann_off.to_le_bytes());
+        data.extend_from_slice(&(field_entries.len() as u32).to_le_bytes());
+        data.extend_from_slice(&(method_entries.len() as u32).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes()); // annotated_parameters_size
+        for &(fidx, slot) in field_entries {
+            data.extend_from_slice(&fidx.to_le_bytes());
+            data.extend_from_slice(&set_item_offs[slot].to_le_bytes());
+        }
+        for &(midx, slot) in method_entries {
+            data.extend_from_slice(&midx.to_le_bytes());
+            data.extend_from_slice(&set_item_offs[slot].to_le_bytes());
+        }
+    }
+
+    if annotation_item_count > 0 {
+        map_items.push((0x2004, annotation_item_count, annotation_item_first_off));
+    }
+    if annotation_set_count > 0 {
+        map_items.push((0x1003, annotation_set_count, annotation_set_first_off));
+    }
+    if annotation_dir_count > 0 {
+        map_items.push((0x2006, annotation_dir_count, annotation_dir_first_off));
     }
 
     // 5. Write map_list (4-byte aligned at end of data section)
@@ -2415,7 +3462,7 @@ fn build_dex_from_classes(classes: &[SmaliClass]) -> Result<AssembleOutput, Smal
         out.extend_from_slice(&super_idx.to_le_bytes());
         out.extend_from_slice(&class_iface_offs[ci].to_le_bytes());
         out.extend_from_slice(&src_idx.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // annotations_off
+        out.extend_from_slice(&class_annotation_dir_offs[ci].to_le_bytes()); // annotations_off
         out.extend_from_slice(&class_data_offs[ci].to_le_bytes());
         out.extend_from_slice(&static_values_offs[ci].to_le_bytes()); // static_values_off
     }
@@ -3110,6 +4157,182 @@ mod tests {
                 .find_class_def("com.fe.demo.ui.MainActivity")
                 .unwrap()
                 .is_none()
+        );
+    }
+    #[test]
+    fn preserves_class_field_and_method_annotations_through_assembly_and_disasm() {
+        let smali = r#"
+.class public Lcom/fe/patch/Annotated;
+.super Ljava/lang/Object;
+.annotation runtime Lkotlin/Metadata;
+    d1 = {
+        "hello",
+        "world"
+    }
+    k = 1
+    mv = {2, 1, 0}
+    xi = 48
+.end annotation
+.annotation system Ldalvik/annotation/Signature;
+    value = {"Ljava/lang/Object;", "Ljava/lang/Runnable;"}
+.end annotation
+
+.field private static final name:Ljava/lang/String;
+    .annotation runtime Lcom/google/gson/annotations/SerializedName;
+        value = "user_name"
+        alternate = {"userName", "username"}
+    .end annotation
+.end field
+
+.field private static final mode:Lorg/greenrobot/eventbus/ThreadMode;
+    .annotation runtime Lfoo/EnumAnn;
+        value = Lorg/greenrobot/eventbus/ThreadMode;->MAIN:Lorg/greenrobot/eventbus/ThreadMode;
+        cls = Ljava/lang/String;
+        flag = true
+        count = 7L
+        ratio = 1.5f
+        nested = .subannotation Lfoo/Nested;
+            x = 1
+            s = "ok"
+        .end subannotation
+    .end annotation
+.end field
+
+.method public getMsg(Ljava/lang/Object;)V
+    .annotation runtime Lorg/greenrobot/eventbus/Subscribe;
+        threadMode = Lorg/greenrobot/eventbus/ThreadMode;->MAIN:Lorg/greenrobot/eventbus/ThreadMode;
+    .end annotation
+    .locals 0
+    return-void
+.end method
+"#;
+
+        let assembled = assemble_smali_to_dex(&[smali]).expect("assemble annotated smali");
+        let dex = DexFile::parse(&assembled.dex_bytes).expect("parse annotated dex");
+        assert!(dex.integrity_report().intact);
+        let idx = dex
+            .find_class_def("com.fe.patch.Annotated")
+            .unwrap()
+            .expect("find class");
+        let anns = dex.class_annotations(idx);
+
+        let meta = anns
+            .class_annotations
+            .iter()
+            .find(|a| a.type_name == "kotlin.Metadata")
+            .expect("kotlin.Metadata class annotation");
+        assert!(meta.elements.contains(&("k".into(), "1".into())));
+        assert!(
+            meta.elements.contains(&("mv".into(), "{2, 1, 0}".into())),
+            "meta elements: {:?}",
+            meta.elements
+        );
+        let d1 = meta
+            .elements
+            .iter()
+            .find(|(k, _)| k == "d1")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert_eq!(
+            d1, "{\"hello\", \"world\"}",
+            "array braces must be preserved"
+        );
+
+        let signature = anns
+            .class_annotations
+            .iter()
+            .find(|a| a.type_name == "dalvik.annotation.Signature")
+            .expect("Signature annotation");
+        assert!(signature.elements.iter().any(|(k, v)| {
+            k == "value" && v == "{\"Ljava/lang/Object;\", \"Ljava/lang/Runnable;\"}"
+        }));
+
+        let name_anns = anns
+            .field_annotations
+            .iter()
+            .find(|(k, _)| k.starts_with("field:com.fe.patch.Annotated#name:"))
+            .map(|(_, v)| v)
+            .expect("SerializedName field annotation");
+        assert_eq!(
+            name_anns[0].type_name,
+            "com.google.gson.annotations.SerializedName"
+        );
+        assert!(
+            name_anns[0]
+                .elements
+                .contains(&("value".into(), "\"user_name\"".into()))
+        );
+        assert!(
+            name_anns[0]
+                .elements
+                .iter()
+                .any(|(k, v)| { k == "alternate" && v == "{\"userName\", \"username\"}" })
+        );
+
+        let enum_anns = anns
+            .field_annotations
+            .iter()
+            .find(|(k, _)| k.starts_with("field:com.fe.patch.Annotated#mode:"))
+            .map(|(_, v)| v)
+            .expect("EnumAnn field annotation");
+        let enum_val = &enum_anns[0].elements;
+        assert!(enum_val.iter().any(|(k, v)| {
+            k == "value"
+                && v == "Lorg/greenrobot/eventbus/ThreadMode;->MAIN:Lorg/greenrobot/eventbus/ThreadMode;"
+        }));
+        assert!(
+            enum_val
+                .iter()
+                .any(|(k, v)| k == "cls" && v == "Ljava/lang/String;")
+        );
+        assert!(enum_val.iter().any(|(k, v)| k == "flag" && v == "true"));
+        assert!(enum_val.iter().any(|(k, v)| k == "count" && v == "7L"));
+        assert!(enum_val.iter().any(|(k, v)| k == "ratio" && v == "1.5f"));
+        assert!(enum_val.iter().any(|(k, v)| {
+            k == "nested"
+                && v.contains(".subannotation Lfoo/Nested;")
+                && v.contains(".end subannotation")
+        }));
+
+        let method_anns = anns
+            .method_annotations
+            .iter()
+            .find(|(k, _)| k.starts_with("method:com.fe.patch.Annotated#getMsg("))
+            .map(|(_, v)| v)
+            .expect("Subscribe method annotation");
+        assert_eq!(
+            method_anns[0].type_name,
+            "org.greenrobot.eventbus.Subscribe"
+        );
+        assert!(method_anns[0].elements.iter().any(|(k, v)| {
+            k == "threadMode"
+                && v == "Lorg/greenrobot/eventbus/ThreadMode;->MAIN:Lorg/greenrobot/eventbus/ThreadMode;"
+        }));
+
+        // Disassemble with FE and reassemble again: annotations must survive both directions.
+        let outline = dex.class_outline(idx).expect("outline");
+        let rendered = dex.render_class_smali(&outline, |_| None);
+        assert!(rendered.contains(".annotation runtime Lorg/greenrobot/eventbus/Subscribe;"));
+        assert!(rendered.contains("d1 = {\"hello\", \"world\"}"));
+        let assembled2 = assemble_smali_to_dex(&[&rendered]).expect("reassemble disasm output");
+        let dex2 = DexFile::parse(&assembled2.dex_bytes).expect("parse reassembled dex");
+        assert!(dex2.integrity_report().intact);
+        let idx2 = dex2
+            .find_class_def("com.fe.patch.Annotated")
+            .unwrap()
+            .unwrap();
+        let anns2 = dex2.class_annotations(idx2);
+        assert_eq!(anns2.class_annotations.len(), 2);
+        assert!(anns2.method_annotations.values().any(|v| {
+            v.iter()
+                .any(|a| a.type_name == "org.greenrobot.eventbus.Subscribe")
+        }));
+        assert!(
+            anns2
+                .field_annotations
+                .values()
+                .flatten()
+                .any(|a| a.type_name == "com.google.gson.annotations.SerializedName")
         );
     }
 }
